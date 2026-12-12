@@ -1,0 +1,62 @@
+#pragma once
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+#include <windows.h>
+#include <wrl/client.h>
+using Microsoft::WRL::ComPtr;
+using std::wstring;
+namespace fs = std::filesystem;
+using Path = fs::path;
+using Bytes = std::vector<BYTE>;
+inline constexpr LPCWSTR imageExtensions[] = {L".jpg",  L".jpeg", L".jpe", L".jfif", L".png",  L".bmp",
+                                              L".gif",  L".tiff", L".tif", L".ico",  L".webp", L".heif",
+                                              L".heic", L".avif", L".wdp", L".jxr"};
+inline void check(HRESULT hr) {
+    if (FAILED(hr))
+        throw hr;
+}
+struct Apartment {
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    ~Apartment() {
+        if (SUCCEEDED(hr))
+            CoUninitialize();
+    }
+};
+struct Frame {
+    Bytes pixels;
+    UINT delay = 100;
+};
+struct Region {
+    UINT x = 0, y = 0, w = 0, h = 0, step = 1;
+    bool operator==(const Region &) const = default;
+    UINT cols() const { return (w + step - 1) / step; }
+    UINT rows() const { return (h + step - 1) / step; }
+};
+struct Image {
+    // Pixels stay in file order. Only the display axes change for EXIF 5..8.
+    UINT orientation = 1;
+    UINT width = 0, height = 0;
+    Region area;
+    std::vector<wstring> metadata;
+    UINT sourceWidth() const { return area.w ? area.w : width; }
+    UINT sourceHeight() const { return area.h ? area.h : height; }
+    UINT displayWidth() const { return orientation >= 5 ? sourceHeight() : sourceWidth(); }
+    UINT displayHeight() const { return orientation >= 5 ? sourceWidth() : sourceHeight(); }
+    std::vector<Frame> frames;
+    size_t size() const { return size_t(width) * height * 4 * frames.size(); }
+};
+using Picture = std::shared_ptr<Image>;
+Picture decode(const Path &, std::stop_token, Region = {}, SIZE = {}, bool prefetch = false);
+using List = std::vector<Path>;
+List browse(const Path &, std::stop_token);
+List folderImages(const Path &, std::stop_token);
+constexpr UINT loaded = WM_APP + 1, listed = WM_APP + 2, detailed = WM_APP + 3;
+inline bool same(const Path &a, const Path &b) { return !_wcsicmp(a.c_str(), b.c_str()); }

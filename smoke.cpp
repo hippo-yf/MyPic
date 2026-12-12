@@ -1,0 +1,662 @@
+#include "main.cpp"
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <psapi.h>
+static bool associationsTest() {
+    std::map<wstring, wstring> values;
+    auto write = [&](const wstring &key, LPCWSTR name, const wstring &value) {
+        values[key + L"|" + name] = value;
+        return ERROR_SUCCESS;
+    };
+    for (wstring path : {L"C:\\old\\MyPic.exe", L"D:\\图片 目录\\MyPic.exe"}) {
+        if (registerViewer(path, write) || values.size() != 7 + 2 * std::size(imageExtensions))
+            return false;
+        if (values[L"Software\\Classes\\MyPic.Image\\shell\\open\\command|"] != L"\"" + path + L"\" \"%1\"" ||
+            values[L"Software\\RegisteredApplications|MyPic"] != L"Software\\MyPic\\Capabilities")
+            return false;
+        for (wstring ext : imageExtensions)
+            if (values[L"Software\\MyPic\\Capabilities\\FileAssociations|" + ext] != L"MyPic.Image" ||
+                !values.contains(L"Software\\Classes\\" + ext + L"\\OpenWithProgids|MyPic.Image"))
+                return false;
+    }
+    auto read = [&](const wstring &key, wstring &value) {
+        auto it = values.find(key + L"|");
+        if (it == values.end())
+            return ERROR_FILE_NOT_FOUND;
+        value = it->second;
+        return ERROR_SUCCESS;
+    };
+    const wstring classes = L"Software\\Classes\\",
+                  backup = L"Software\\MyPic\\Capabilities\\PreviousAssociations|";
+    values[classes + L".jpg|"] = L"jpg";
+    values[classes + L".gif|"] = L"";
+    wstring failed;
+    for (int round = 0; round < 2; ++round) {
+        if (resetBaseAssociations(read, write, failed) || !failed.empty())
+            return false;
+        for (wstring ext : imageExtensions)
+            if (values[classes + ext + L"|"] != L"MyPic.Image" ||
+                values[backup + ext] != (ext == L".jpg"   ? L"=jpg"
+                                         : ext == L".gif" ? L"="
+                                                          : L"-"))
+                return false;
+    }
+    values[classes + L".jpg|"] = L"other";
+    values[classes + L".png|"] = L"png";
+    auto denied = [&](const wstring &key, LPCWSTR name, const wstring &value) {
+        return wstring(name) == L".jpg" ? ERROR_ACCESS_DENIED : write(key, name, value);
+    };
+    if (resetBaseAssociations(read, denied, failed) != ERROR_ACCESS_DENIED || failed != L" .jpg" ||
+        values[classes + L".jpg|"] != L"other" || values[classes + L".png|"] != L"MyPic.Image" ||
+        values[backup + L".png"] != L"=png")
+        return false;
+    return registerViewer(L"test", [](auto &&...) { return ERROR_ACCESS_DENIED; }) == ERROR_ACCESS_DENIED;
+}
+static bool edgeTest(App &app, RECT r) {
+    auto screen = GetDC(app.win);
+    auto dc = CreateCompatibleDC(screen);
+    auto bitmap = CreateCompatibleBitmap(screen, r.right, r.bottom);
+    ReleaseDC(app.win, screen);
+    auto old = SelectObject(dc, bitmap);
+    auto saved = app.colors;
+    bool ok = true;
+    auto verse = welcomeVerse();
+    auto font = CreateFontW(-24, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"KaiTi");
+    auto oldFont = SelectObject(dc, font);
+    for (auto line : welcomeVerses) {
+        SIZE extent{};
+        ok &= GetTextExtentPoint32W(dc, line, lstrlenW(line), &extent) && extent.cx > 0 && extent.cx <= 400 &&
+              extent.cy <= 35;
+    }
+    SelectObject(dc, oldFont);
+    DeleteObject(font);
+    for (auto theme : themes) {
+        app.colors = theme;
+        PatBlt(dc, 0, 0, r.right, r.bottom, WHITENESS);
+        app.welcome(dc);
+        ok &= welcomeVerse() == verse;
+        auto bg = nativeColor(app.colors.canvas);
+        for (int x = 0; x < r.right; ++x)
+            ok &= GetPixel(dc, x, r.bottom - 1) == bg;
+        for (int y = 0; y < r.bottom; ++y)
+            ok &= GetPixel(dc, r.right - 1, y) == bg;
+    }
+    app.colors = saved;
+    SelectObject(dc, old);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+    return ok;
+}
+static bool popupTest(App &app, const Path &path) {
+    const auto originalTheme = app.themeIndex;
+    auto owner = app.win;
+    BITMAPINFO bi{};
+    auto &h = bi.bmiHeader;
+    h.biSize = sizeof(h);
+    h.biWidth = 1300;
+    h.biHeight = 1000;
+    h.biPlanes = 1;
+    h.biBitCount = 32;
+    auto dc = CreateCompatibleDC(nullptr);
+    void *bits = nullptr;
+    auto bitmap = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bitmap)
+        return false;
+    auto old = SelectObject(dc, bitmap);
+    for (UINT n = 0; n < std::size(themes); ++n) {
+        app.setTheme(n);
+        ActionsMenu m(app.colors, 96);
+        app.populateMenu(m);
+        int count = GetMenuItemCount(m.root);
+        if (count < 14)
+            return false;
+        int y = 0, branches = 0;
+        for (int i = 0; i < count; ++i) {
+            MENUITEMINFO mi{sizeof(mi)};
+            mi.fMask = MIIM_DATA | MIIM_SUBMENU | MIIM_FTYPE;
+            if (!GetMenuItemInfo(m.root, i, TRUE, &mi) || !mi.dwItemData || !(mi.fType & MFT_OWNERDRAW))
+                return false;
+            if (mi.hSubMenu) {
+                if (GetMenuItemCount(mi.hSubMenu) < 3)
+                    return false;
+                ++branches;
+            }
+            auto &row = *reinterpret_cast<ActionsMenu::Row *>(mi.dwItemData);
+            auto height = row.name.empty() ? 11 : 36;
+            m.draw(dc, {0, y, 264, y + height}, row, i == 1);
+            y += height;
+        }
+        if (branches != 4)
+            return false;
+        for (bool failure : {false, true}) {
+            RecycleDialog prompt(owner, app.colors, path, failure);
+            auto dlg = CreateDialogParam(GetModuleHandle(nullptr), MAKEINTRESOURCE(IDD_RECYCLE), owner,
+                                         RecycleDialog::proc, reinterpret_cast<LPARAM>(&prompt));
+            if (!dlg)
+                return false;
+            if (LOWORD(SendMessage(dlg, DM_GETDEFID, 0, 0)) != IDCANCEL)
+                return false;
+            if ((GetWindowLongPtr(GetDlgItem(dlg, IDCANCEL), GWL_STYLE) & BS_TYPEMASK) != BS_OWNERDRAW)
+                return false;
+            if (GetWindowTextLength(GetDlgItem(dlg, IDC_PHOTO_PATH)) != int(path.native().size()))
+                return false;
+            SetViewportOrgEx(dc, 284, failure ? 480 : 0, nullptr);
+            GetClientRect(dlg, &prompt.client);
+            prompt.paint(dc);
+            for (int id : {IDCANCEL, IDOK, IDC_PHOTO_PATH}) {
+                if (failure && id == IDOK)
+                    continue;
+                HWND child = GetDlgItem(dlg, id);
+                RECT r{};
+                GetWindowRect(child, &r);
+                MapWindowPoints(nullptr, dlg, reinterpret_cast<POINT *>(&r), 2);
+                if (id == IDC_PHOTO_PATH) {
+                    int saved = SaveDC(dc);
+                    OffsetViewportOrgEx(dc, r.left, r.top, nullptr);
+                    SendMessage(child, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT);
+                    RestoreDC(dc, saved);
+                } else {
+                    DRAWITEMSTRUCT draw{};
+                    draw.hDC = dc;
+                    draw.CtlID = id;
+                    draw.hwndItem = child;
+                    draw.rcItem = r;
+                    if (id == IDCANCEL)
+                        draw.itemState = ODS_FOCUS;
+                    prompt.drawButton(draw);
+                }
+            }
+            SetViewportOrgEx(dc, 0, 0, nullptr);
+            DestroyWindow(dlg);
+        }
+        if (n == 0 && app.preferences.parent_path().filename().wstring().starts_with(L"theme-check-")) {
+            GdiFlush();
+            BITMAPFILEHEADER bf{};
+            bf.bfType = 0x4d42;
+            bf.bfOffBits = sizeof(bf) + sizeof(h);
+            bf.bfSize = bf.bfOffBits + h.biWidth * h.biHeight * 4;
+            std::ofstream out(app.preferences.parent_path() / L"popup.dib", std::ios::binary);
+            out.write(reinterpret_cast<char *>(&bf), sizeof(bf));
+            out.write(reinterpret_cast<char *>(&h), sizeof(h));
+            out.write(static_cast<char *>(bits), bf.bfSize - bf.bfOffBits);
+        }
+    }
+    SelectObject(dc, old);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+    app.setTheme(originalTheme);
+    std::cout << "Popup layout, default cancel and " << std::size(themes) << " palettes PASS" << std::endl;
+    return true;
+}
+static void memory(const char *phase) {
+    PROCESS_MEMORY_COUNTERS_EX m{};
+    GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&m), sizeof(m));
+    std::cout << phase << " private KiB " << m.PrivateUsage / 1024 << " working KiB "
+              << m.WorkingSetSize / 1024 << std::endl;
+}
+int wmain(int argc, wchar_t **argv) {
+    if (argc != 2)
+        return 1;
+    Apartment com;
+    App app;
+    WNDCLASSEX wc{sizeof(WNDCLASSEX)};
+    wc.hInstance = GetModuleHandle(nullptr);
+    wc.lpfnWndProc = windowProc;
+    wc.lpszClassName = L"ViewerTest";
+    wc.hIcon =
+        static_cast<HICON>(LoadImage(wc.hInstance, MAKEINTRESOURCE(101), IMAGE_ICON, 32, 32, LR_SHARED));
+    wc.hIconSm =
+        static_cast<HICON>(LoadImage(wc.hInstance, MAKEINTRESOURCE(101), IMAGE_ICON, 16, 16, LR_SHARED));
+    RegisterClassEx(&wc);
+    auto hwnd = CreateWindow(wc.lpszClassName, L"test", WS_OVERLAPPEDWINDOW, 0, 0, 900, 650, nullptr, nullptr,
+                             wc.hInstance, &app);
+    if (!hwnd)
+        return 2;
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(client.right, client.bottom));
+    if (wstring(argv[1]) == L"--empty") {
+        if (!associationsTest())
+            return 80;
+        if (!edgeTest(app, client))
+            return 81;
+        ActionsMenu menu(app.colors, 96);
+        app.populateMenu(menu);
+        if (GetMenuState(menu.root, SetDefaults, MF_BYCOMMAND) == UINT(-1))
+            return 82;
+        for (UINT dpi : {96, 120, 144, 192}) {
+            if (dpi != 96)
+                app.setWindowIcons(dpi);
+            for (int kind : {ICON_BIG, ICON_SMALL, ICON_SMALL2}) {
+                auto icon = reinterpret_cast<HICON>(SendMessage(hwnd, WM_GETICON, kind, dpi));
+                ICONINFO info{};
+                if (!icon || !GetIconInfo(icon, &info)) {
+                    std::cerr << "Missing icon " << kind << " at " << dpi << " DPI" << std::endl;
+                    return 55;
+                }
+                BITMAP bitmap{};
+                GetObject(info.hbmColor, sizeof(bitmap), &bitmap);
+                DeleteObject(info.hbmColor);
+                DeleteObject(info.hbmMask);
+                if (bitmap.bmWidth != GetSystemMetricsForDpi(kind == ICON_BIG ? SM_CXICON : SM_CXSMICON,
+                                                             dpi == 96 ? GetDpiForWindow(hwnd) : dpi))
+                    return 56;
+            }
+            std::cout << "WM_GETICON big, small, small2 PASS at " << dpi << " DPI" << std::endl;
+        }
+        for (int size : {16, 20, 24, 32, 40, 48, 64, 80, 96, 128, 256}) {
+            auto h =
+                static_cast<HICON>(LoadImage(wc.hInstance, MAKEINTRESOURCE(101), IMAGE_ICON, size, size, 0));
+            if (!h)
+                return 24;
+            DestroyIcon(h);
+        }
+        std::cout << "Embedded icons PASS" << std::endl;
+        if (app.preferences.parent_path().filename().wstring().starts_with(L"theme-check-")) {
+            if (app.themeIndex != 0)
+                return 27;
+            app.action(Action(ThemeFirst + 3));
+            if (GetPrivateProfileIntW(L"View", L"Theme", 0, app.preferences.c_str()) != 3)
+                return 28;
+            std::cout << "Default and saved theme PASS" << std::endl;
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        SendMessage(hwnd, WM_PAINT, 0, 0);
+        memory("empty");
+        if (app.g.dc || app.hit(app.W / 2 - 85 * app.dpi, app.H / 2 + 85 * app.dpi) != 0 ||
+            app.hit(app.W / 2 + 85 * app.dpi, app.H / 2 + 85 * app.dpi) != 1)
+            return 17;
+        app.loading = true;
+        app.loadingSince = GetTickCount64();
+        SendMessage(hwnd, WM_TIMER, 3, 0);
+        if (!app.message.empty())
+            return 18;
+        app.loadingSince -= 500;
+        SendMessage(hwnd, WM_TIMER, 3, 0);
+        if (app.message != L"正在加载…")
+            return 19;
+        std::cout << "Idle and 500 ms delay PASS" << std::endl;
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (fs::is_regular_file(argv[1])) {
+        auto start = GetTickCount64();
+        app.open(argv[1]);
+        while (!app.pic && GetTickCount64() - start < 5000) {
+            MSG msg;
+            while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE))
+                DispatchMessage(&msg);
+            Sleep(1);
+        }
+        if (!app.pic) {
+            std::cerr << "No image after 5 seconds" << std::endl;
+            std::quick_exit(10);
+        }
+        auto decoded = GetTickCount64();
+        memory("decoded");
+        app.paint();
+        auto painted = GetTickCount64();
+        memory("photo");
+        if (!popupTest(app, fs::absolute(argv[1])))
+            return 75;
+        if (app.preferences.parent_path().filename().wstring().starts_with(L"theme-check-") &&
+            app.themeIndex != 3)
+            return 29;
+        app.preferences.clear();
+        app.setTheme(999);
+        if (app.themeIndex != 0)
+            return 25;
+        for (UINT i = 0; i < std::size(themes); ++i) {
+            app.action(Action(ThemeFirst + i));
+            app.paint();
+            if (app.themeIndex != i || app.colors.canvas != themes[i].canvas)
+                return 26;
+        }
+        app.setTheme(0);
+        std::cout << "Theme rendering PASS" << std::endl;
+        if (app.loading || !app.message.empty())
+            return 20;
+        app.action(InfoAll);
+        app.paint();
+        float initial = app.bottom();
+        app.action(InfoOff);
+        app.paint();
+        if (app.hasInfo() || app.bottom() <= initial)
+            return 21;
+        app.action(InfoBasic);
+        app.paint();
+        if (!app.hasInfo() || app.bottom() != initial)
+            return 22;
+        app.action(InfoAll);
+        std::cout << "Metadata modes PASS" << std::endl;
+        std::cout << app.iw() << "x" << app.ih() << " EXIF " << app.pic->orientation << " load "
+                  << decoded - start << " ms, first paint " << painted - decoded << " ms" << std::endl;
+        std::cout << "preview " << app.pic->width << "x" << app.pic->height << " bytes " << app.pic->size()
+                  << std::endl;
+        for (auto &item : app.pic->metadata)
+            std::wcout << item << L" | ";
+        std::cout << std::endl;
+        if (app.pic->area.step > 1) {
+            auto detail = [&] {
+                app.paint();
+                auto end = GetTickCount64() + 4000;
+                while (GetTickCount64() < end) {
+                    MSG msg;
+                    while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE))
+                        DispatchMessage(&msg);
+                    if (app.tile && app.tile->area == app.wanted) {
+                        app.paint();
+                        auto r = app.tile->area;
+                        std::cout << "tile " << r.x << "," << r.y << " " << r.w << "x" << r.h << " step "
+                                  << r.step << " bytes " << app.tile->size() << std::endl;
+                        return app.g.detail != nullptr && app.tile->frames.empty();
+                    }
+                    Sleep(5);
+                }
+                return false;
+            };
+            app.action(Actual);
+            if (!detail())
+                return 12;
+            memory("actual");
+            SendMessage(hwnd, WM_SIZE, SIZE_MINIMIZED, 0);
+            if (app.g.dc || app.tile || app.g.bitmap || app.g.detail)
+                return 31;
+            memory("minimized");
+            SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(client.right, client.bottom));
+            if (!detail())
+                return 30;
+            // Compare interior pixels against a full decode only in this test.
+            if (uint64_t(app.pic->sourceWidth()) * app.pic->sourceHeight() <= 25000000) {
+                auto reference =
+                    decode(argv[1], {}, Region{0, 0, app.pic->sourceWidth(), app.pic->sourceHeight(), 1});
+                auto r = app.tile->area;
+                auto crop = decode(argv[1], {}, r);
+                for (UINT y = 16; y + 16 < r.h; y += 97)
+                    for (UINT x = 16; x + 16 < r.w; x += 101)
+                        if (memcmp(&reference->frames[0].pixels[((r.y + y) * reference->width + r.x + x) * 4],
+                                   &crop->frames[0].pixels[(y * r.w + x) * 4], 4))
+                            return 16;
+            }
+            app.dx = 300;
+            app.dy = -210;
+            app.action(Right);
+            app.action(Mirror);
+            if (!detail())
+                return 13;
+            app.zoom(.4f, app.W / 2, app.bottom() / 2);
+            if (!detail())
+                return 14;
+            app.action(Left);
+            app.action(Fit);
+            app.paint();
+            if (app.tile || app.g.detail || app.wanted.w)
+                return 15;
+        }
+        SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(432, 280));
+        for (auto mode : {InfoAll, InfoBasic, InfoOff}) {
+            app.action(mode);
+            app.paint();
+            for (int i = 0; i < buttonCount; ++i) {
+                auto r = app.button(i);
+                if (r.left < 0 || r.right > app.W / app.dpi ||
+                    app.hit((r.left + r.right) * app.dpi / 2, (r.top + r.bottom) * app.dpi / 2) != i)
+                    return 23;
+            }
+        }
+        std::cout << "Compact layout PASS" << std::endl;
+        SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(2560, 1440));
+        app.paint();
+        if (!app.g.accelerated || !app.g.bitmap)
+            return 32;
+        SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(900, 650));
+        app.paint();
+        if (!app.g.compact || !app.g.bitmap)
+            return 33;
+        std::cout << "Renderer switch PASS" << std::endl;
+        DestroyWindow(hwnd);
+        return app.g.bitmap ? 0 : 11;
+    }
+    auto wait = [&](auto done) {
+        auto deadline = GetTickCount64() + 10000;
+        while (!done()) {
+            MSG m;
+            while (PeekMessage(&m, nullptr, 0, 0, PM_REMOVE))
+                DispatchMessage(&m);
+            if (GetTickCount64() > deadline)
+                return false;
+            Sleep(5);
+        }
+        return true;
+    };
+    if (wstring(argv[1]) == L"--recycle-test") {
+        // Create an exclusive, disposable directory and three tiny GIFs.
+        Path dir = app.preferences.parent_path() / L"recycle-fixtures";
+        if (!fs::create_directory(dir))
+            return 61;
+        constexpr unsigned char gif[] = {'G', 'I', 'F', '8', '9', 'a', 1,   0,  1, 0, 128, 0,
+                                         0,   0,   0,   0,   255, 255, 255, 44, 0, 0, 0,   0,
+                                         1,   0,   1,   0,   0,   2,   2,   68, 1, 0, 59};
+        for (auto name : {L"1.gif", L"2.gif", L"3.gif"})
+            std::ofstream(dir / name, std::ios::binary)
+                .write(reinterpret_cast<const char *>(gif), sizeof(gif));
+        app.open(dir);
+        if (!wait([&] { return app.pic && app.files.size() == 3; }))
+            return 62;
+        static int prompts = 0;
+        app.reportDeleteFailure = [](HWND) {
+            std::cerr << "Recycle failed" << std::endl;
+            std::quick_exit(73);
+        };
+        app.confirmDelete = [](HWND, const Path &) {
+            ++prompts;
+            return false;
+        };
+        SendMessage(hwnd, WM_KEYDOWN, VK_DELETE, 1LL << 30);
+        if (prompts)
+            return 63;
+        SendMessage(hwnd, WM_KEYDOWN, VK_DELETE, 0);
+        if (prompts != 1 || !fs::exists(dir / L"1.gif"))
+            return 64;
+        int bin = -1;
+        for (int i = 0; i < buttonCount; ++i) {
+            if (buttons[i].action == Recycle)
+                bin = i;
+            if (buttons[i].action == Prev || buttons[i].action == Next || buttons[i].action == Open)
+                return 65;
+        }
+        if (bin < 0)
+            return 66;
+        auto rect = app.button(bin);
+        auto click = [&] {
+            SendMessage(hwnd, WM_LBUTTONDOWN, 0,
+                        MAKELPARAM(int((rect.left + rect.right) * app.dpi / 2),
+                                   int((rect.top + rect.bottom) * app.dpi / 2)));
+        };
+        click();
+        if (prompts != 2 || app.files.size() != 3 || !fs::exists(dir / L"1.gif"))
+            return 67;
+        static Path expected;
+        app.confirmDelete = [](HWND, const Path &path) {
+            ++prompts;
+            return path == expected;
+        };
+        expected = dir / L"1.gif";
+        click();
+        if (!wait([&] { return app.pic && app.files.size() == 2; }) || fs::exists(expected) ||
+            app.files[app.index] != dir / L"2.gif")
+            return 68;
+        app.action(Next);
+        if (!wait([&] { return bool(app.pic); }))
+            return 69;
+        expected = dir / L"3.gif";
+        SendMessage(hwnd, WM_KEYDOWN, VK_DELETE, 0);
+        if (!wait([&] { return app.pic && app.files.size() == 1; }) || fs::exists(expected) || app.index != 0)
+            return 70;
+        expected = dir / L"2.gif";
+        click();
+        if (!app.files.empty() || app.pic || app.loading || fs::exists(expected) || prompts != 5)
+            return 71;
+        SendMessage(hwnd, WM_KEYDOWN, VK_DELETE, 0);
+        if (prompts != 5)
+            return 72;
+        std::cout << "Delete button/key, cancel, recycle and navigation PASS" << std::endl;
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (fs::exists(Path(argv[1]) / L"01.jpg")) {
+        auto settle = [&](int ms) {
+            auto until = GetTickCount64() + ms;
+            return wait([&] { return GetTickCount64() >= until; });
+        };
+        SetWindowPos(hwnd, nullptr, 0, 0, 1500, 1000, SWP_NOZORDER | SWP_NOMOVE);
+        GetClientRect(hwnd, &client);
+        SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(client.right, client.bottom));
+        app.open(Path(argv[1]) / L"01.jpg");
+        if (!wait([&] { return app.pic && app.files.size() >= 6; }))
+            return 40;
+        app.paint();
+        memory("first");
+        for (int pass = 0; pass < 4; ++pass) {
+            for (size_t i = 1; i < app.files.size(); ++i) {
+                app.action(pass % 2 ? Prev : Next);
+                if (!wait([&] { return bool(app.pic); }))
+                    return 41;
+                app.paint();
+                settle(130);
+            }
+            memory("pass");
+        }
+        settle(3300);
+        memory("idle");
+        app.action(Next);
+        if (!wait([&] { return bool(app.pic); }))
+            return 42;
+        app.action(Next);
+        if (!wait([&] { return bool(app.pic); }))
+            return 43;
+        app.paint();
+        settle(500);
+        memory("middle active");
+        std::cout << "prefetch bytes " << app.loader.prefetchedBytes() << std::endl;
+        if (app.loader.prefetchedBytes() > (8ull << 20))
+            return 44;
+        settle(2500);
+        memory("middle idle");
+        if (app.loader.prefetchedBytes() != 0)
+            return 45;
+        std::cout << "Idle cache release PASS" << std::endl;
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    auto dropPath = [&](const Path &input) {
+        auto path = fs::absolute(input).wstring();
+        auto handle = GlobalAlloc(GHND, sizeof(DROPFILES) + (path.size() + 2) * sizeof(wchar_t));
+        auto drop = static_cast<DROPFILES *>(GlobalLock(handle));
+        if (!drop)
+            throw E_OUTOFMEMORY;
+        drop->pFiles = sizeof(DROPFILES);
+        drop->fWide = TRUE;
+        memcpy(drop + 1, path.c_str(), path.size() * sizeof(wchar_t));
+        GlobalUnlock(handle);
+        SendMessage(hwnd, WM_DROPFILES, reinterpret_cast<WPARAM>(handle), 0);
+    };
+    Path folder(argv[1]);
+    dropPath(folder);
+    if (!wait([&] { return !app.loading; }) || !app.pic || app.files.size() != 5 || app.index != 0 ||
+        app.files.front().filename() != L"1.jpg" || app.files[1].filename() != L"2.webp")
+        return 58;
+    app.paint();
+    dropPath(folder / L"10.png");
+    if (!wait([&] { return app.pic && app.files.size() == 5; }) || app.index != 2)
+        return 59;
+    app.open(app.preferences.parent_path());
+    if (!wait([&] { return !app.loading; }) || app.pic || !app.files.empty() || app.message.empty())
+        return 60;
+    app.open(folder);
+    app.open(folder / L"1.jpg");
+    std::cout << "File/folder drops and empty directory PASS" << std::endl;
+    try {
+        decode(Path(argv[1]) / L"11.gif", {}, {}, {}, true);
+        return 34;
+    } catch (HRESULT hr) {
+        if (hr != E_ABORT)
+            return 35;
+    }
+    if (!wait([&] { return app.pic && app.files.size() == 5; }))
+        return 3;
+    try {
+        auto wheel = [&](int delta, WORD modifiers = 0) {
+            POINT p{client.right / 2, client.bottom / 2};
+            ClientToScreen(hwnd, &p);
+            SendMessage(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(modifiers, WORD(delta)), MAKELPARAM(p.x, p.y));
+        };
+        float original = app.z;
+        wheel(120, MK_CONTROL);
+        if (app.index != 0 || std::abs(app.z / original - 1.25f) > 0.00001f)
+            return 46;
+        wheel(-120, MK_CONTROL);
+        if (app.index != 0 || std::abs(app.z / original - 1.f) > 0.00001f)
+            return 57;
+        wheel(-60);
+        if (app.index != 0)
+            return 47;
+        wheel(-60);
+        if (!wait([&] { return !app.loading; }) || app.index != 1 || app.boundaryUntil)
+            return 48;
+        wheel(120);
+        if (!wait([&] { return !app.loading; }) || app.index != 0 || !app.boundaryUntil)
+            return 49;
+        app.paint();
+        wheel(120);
+        if (!wait([&] { return !app.loading; }) || app.index != 4 || !app.boundaryUntil)
+            return 50;
+        app.paint();
+        wheel(-120);
+        if (!wait([&] { return !app.loading; }) || app.index != 0 || !app.boundaryUntil)
+            return 51;
+        if (!wait([&] { return !app.boundaryUntil; }))
+            return 52;
+        SendMessage(hwnd, WM_KEYDOWN, VK_LEFT, 0);
+        if (app.index != 4)
+            return 53;
+        app.action(Next);
+        if (!wait([&] { return !app.loading; }) || app.index != 0)
+            return 54;
+        std::cout << "Wheel zoom, loop and timed boundary notices PASS" << std::endl;
+        for (auto name : {L"1.jpg", L"2.webp", L"10.png", L"11.gif"}) {
+            if (!wait([&] { return bool(app.pic); }) || app.files[app.index].filename() != name)
+                return 4;
+            std::wcout << name << L" " << app.pic->width << L"x" << app.pic->height << L" frames "
+                       << app.pic->frames.size() << std::endl;
+            app.paint();
+            if (!app.g.bitmap)
+                return 5;
+            app.action(Right);
+            app.action(Mirror);
+            app.action(Plus);
+            app.paint();
+            if (app.index == 3 && (app.pic->frames.size() != 2 || !wait([&] { return app.frame == 1; })))
+                return 6;
+            app.action(Next);
+        }
+        if (!wait([&] { return app.message.find(L"无法") != wstring::npos; }))
+            return 7;
+        for (int i = 0; i < 30; i++) {
+            app.action(Prev);
+            app.action(Next);
+        }
+        SendMessage(hwnd, WM_KEYDOWN, VK_HOME, 0);
+        if (!wait([&] { return bool(app.pic); }) || app.index != 0)
+            return 8;
+        app.paint();
+        std::cout << "PASS" << std::endl;
+    } catch (HRESULT hr) {
+        std::cout << "Render failed " << std::hex << hr << std::endl;
+        return 9;
+    }
+    DestroyWindow(hwnd);
+    return 0;
+}

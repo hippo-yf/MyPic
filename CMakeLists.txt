@@ -1,0 +1,27 @@
+cmake_minimum_required(VERSION 3.22)
+project(MyPic VERSION 1.0.0 LANGUAGES CXX RC)
+add_executable(ViewerApp WIN32 main.cpp imaging.cpp browser.cpp viewer.rc)
+set_target_properties(ViewerApp PROPERTIES OUTPUT_NAME MyPic MSVC_RUNTIME_LIBRARY MultiThreaded)
+set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT ViewerApp)
+target_compile_features(ViewerApp PRIVATE cxx_std_20)
+target_compile_definitions(ViewerApp PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(ViewerApp PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4;/permissive-;/EHsc>")
+target_link_libraries(ViewerApp PRIVATE windowscodecs d2d1 dwrite d3d11 dxgi dwmapi shlwapi shell32 ole32 oleaut32 uuid comdlg32 gdi32)
+
+target_include_directories(ViewerApp SYSTEM PRIVATE deps/include)
+target_link_directories(ViewerApp PRIVATE deps/lib)
+target_link_libraries(ViewerApp PRIVATE turbojpeg-static libwebpdemux libwebp)
+
+# Direct IDE builds publish after linking. The public target also repairs a
+# missing Bin or refreshes documentation when no compilation was necessary.
+set(publish "${CMAKE_COMMAND}" "-DAPP=$<TARGET_FILE:ViewerApp>" -P "${CMAKE_CURRENT_SOURCE_DIR}/publish.cmake")
+add_custom_command(TARGET ViewerApp POST_BUILD COMMAND ${publish} VERBATIM)
+add_custom_target(MyPic ALL COMMAND ${publish} DEPENDS ViewerApp VERBATIM)
+
+
+add_executable(ViewerTest EXCLUDE_FROM_ALL smoke.cpp imaging.cpp browser.cpp viewer.rc)
+foreach(prop COMPILE_FEATURES COMPILE_DEFINITIONS COMPILE_OPTIONS INCLUDE_DIRECTORIES LINK_DIRECTORIES LINK_LIBRARIES MSVC_RUNTIME_LIBRARY)
+  get_target_property(value ViewerApp ${prop})
+  set_property(TARGET ViewerTest PROPERTY ${prop} "${value}")
+endforeach()
+

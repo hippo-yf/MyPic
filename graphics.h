@@ -1,0 +1,118 @@
+#pragma once
+#include "viewer.h"
+#include <d2d1_1.h>
+#include <d3d11.h>
+#include <dwrite.h>
+#include <dxgi1_2.h>
+using namespace D2D1;
+
+struct Graphics {
+    ComPtr<IDXGISwapChain1> swap;
+    ComPtr<ID2D1RenderTarget> dc;
+    ComPtr<ID2D1DeviceContext> accelerated;
+    ComPtr<ID2D1HwndRenderTarget> compact;
+    ComPtr<ID2D1Bitmap1> target;
+    ComPtr<ID2D1Bitmap> bitmap;
+    ComPtr<ID2D1Bitmap> detail;
+    ComPtr<ID2D1SolidColorBrush> brush;
+    ComPtr<IDWriteFactory> fonts;
+    ComPtr<IDWriteTextFormat> body, icons;
+    UINT width = 0, height = 0;
+    bool gpuRequested = false;
+    void initGpu(HWND window) {
+        ComPtr<ID3D11Device> gpu;
+        for (auto driver : {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP}) {
+            if (SUCCEEDED(D3D11CreateDevice(nullptr, driver, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                            nullptr, 0, D3D11_SDK_VERSION, &gpu, nullptr, nullptr)))
+                break;
+        }
+        if (!gpu)
+            throw E_FAIL;
+        ComPtr<IDXGIDevice> device;
+        check(gpu.As(&device));
+        ComPtr<IDXGIAdapter> adapter;
+        check(device->GetAdapter(&adapter));
+        ComPtr<IDXGIFactory2> factory;
+        check(adapter->GetParent(IID_PPV_ARGS(&factory)));
+        DXGI_SWAP_CHAIN_DESC1 desc{};
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        // This HWND alternates between software output and DXGI. Use a
+        // single blit back buffer so both presentation paths can share it.
+        desc.BufferCount = 1;
+        desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+        check(factory->CreateSwapChainForHwnd(gpu.Get(), window, &desc, nullptr, nullptr, &swap));
+        factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
+        ComPtr<ID2D1Device> d2d;
+        check(D2D1CreateDevice(device.Get(), nullptr, &d2d));
+        check(d2d->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &accelerated));
+        dc = accelerated;
+    }
+    void init(HWND window, UINT w, UINT h, bool useGpu) {
+        gpuRequested = useGpu;
+        // A single software surface avoids the driver and swap chain for small stills.
+        if (!useGpu) {
+            ComPtr<ID2D1Factory> factory;
+            check(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf()));
+            auto props = RenderTargetProperties(
+                D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96, 96);
+            if (SUCCEEDED(factory->CreateHwndRenderTarget(
+                    props, HwndRenderTargetProperties(window, SizeU(w, h)), &compact))) {
+                dc = compact;
+                width = w;
+                height = h;
+            }
+        }
+        if (!dc)
+            initGpu(window);
+        dc->SetDpi(96, 96);
+        check(dc->CreateSolidColorBrush(ColorF(0xffffff), &brush));
+        check(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                  reinterpret_cast<IUnknown **>(fonts.GetAddressOf())));
+        auto font = [&](LPCWSTR family, float size, IDWriteTextFormat **out) {
+            check(fonts->CreateTextFormat(family, nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                          DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size,
+                                          L"zh-CN", out));
+            (*out)->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            (*out)->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        };
+        font(L"Microsoft YaHei UI", 13, &body);
+        font(L"Segoe Fluent Icons", 17, &icons);
+    }
+    ComPtr<IDXGISurface> surfaceForInit() {
+        ComPtr<IDXGISurface> surface;
+        check(swap->GetBuffer(0, IID_PPV_ARGS(&surface)));
+        return surface;
+    }
+    void resize(UINT w, UINT h) {
+        if (w == width && h == height)
+            return;
+        if (compact) {
+            check(compact->Resize(SizeU(w, h)));
+            width = w;
+            height = h;
+            return;
+        }
+        accelerated->SetTarget(nullptr);
+        target.Reset();
+        check(swap->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0));
+        auto props = BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                                       PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
+        check(accelerated->CreateBitmapFromDxgiSurface(surfaceForInit().Get(), &props, &target));
+        accelerated->SetTarget(target.Get());
+        width = w;
+        height = h;
+    }
+    void rect(D2D1_RECT_F area, UINT color, float radius = 0) {
+        brush->SetColor(ColorF(color));
+        dc->FillRoundedRectangle(RoundedRect(area, radius, radius), brush.Get());
+    }
+    void label(const wstring &str, D2D1_RECT_F area, UINT color, IDWriteTextFormat *font,
+               DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_CENTER) {
+        brush->SetColor(ColorF(color));
+        font->SetTextAlignment(align);
+        dc->DrawText(str.data(), UINT(str.size()), font, area, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+};

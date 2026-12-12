@@ -1,0 +1,1230 @@
+#include "actions_menu.h"
+#include "associations.h"
+#include "graphics.h"
+#include "loader.h"
+#include "recycle.h"
+#include "themes.h"
+#include "verses.h"
+#include <cmath>
+#include <commdlg.h>
+#include <dwmapi.h>
+#include <future>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <windowsx.h>
+
+enum Action {
+    Open = 1,
+    Prev,
+    Next,
+    Minus,
+    Fit,
+    Actual,
+    Plus,
+    Left,
+    Right,
+    Full,
+    More,
+    Mirror,
+    Vertical,
+    Locate,
+    Copy,
+    Pause,
+    Refresh,
+    FitWidth,
+    FitHeight,
+    Properties,
+    OpenFolder,
+    Recycle,
+    SetDefaults,
+    InfoAll,
+    InfoBasic,
+    InfoOff,
+    ThemeFirst = 100,
+    ThemeLast = ThemeFirst + int(std::size(themes)) - 1
+};
+struct Button {
+    Action action;
+    LPCWSTR icon;
+    LPCWSTR name;
+};
+constexpr Button buttons[] = {{Minus, L"", L"缩小  −"},
+                              {Fit, L"", L"适应窗口  0"},
+                              {Actual, L"", L"原始尺寸  1"},
+                              {Plus, L"", L"放大  +"},
+                              {Left, L"\uE7AD", L"向左旋转  L"},
+                              {Right, L"\uE7AD", L"向右旋转  R"},
+                              {Full, L"", L"全屏  F11"},
+                              {More, L"", L"更多操作"},
+                              {Recycle, L"\uE74D", L"移到回收站  Delete"}};
+constexpr int buttonCount = int(std::size(buttons));
+struct App {
+    HWND win{};
+    // Class icons alone are not returned by all WM_GETICON queries.
+    HICON bigIcon{}, smallIcon{};
+    void setWindowIcons(UINT resolution) {
+        auto install = [&](HICON &owned, int kind, int metric) {
+            const int side = GetSystemMetricsForDpi(metric, resolution);
+            auto icon = static_cast<HICON>(
+                LoadImage(GetModuleHandle(nullptr), MAKEINTRESOURCE(101), IMAGE_ICON, side, side, 0));
+            if (!icon)
+                return;
+            auto previous = owned;
+            owned = icon;
+            SendMessage(win, WM_SETICON, kind, reinterpret_cast<LPARAM>(icon));
+            if (previous)
+                DestroyIcon(previous);
+        };
+        install(bigIcon, ICON_BIG, SM_CXICON);
+        install(smallIcon, ICON_SMALL, SM_CXSMICON);
+    }
+    Graphics g;
+    Loader loader;
+    List files;
+    size_t index = 0;
+    Picture pic;
+    UINT frame = 0;
+    bool paused = false, full = false, drag = false, fit = true;
+    float W = 0, H = 0, dpi = 1, z = 1, dx = 0, dy = 0, mx = 1, my = 1;
+    int turns = 0, hover = -1;
+    POINT last{};
+    WINDOWPLACEMENT saved{sizeof(WINDOWPLACEMENT)};
+    wstring message;
+    ULONGLONG loadingSince = 0;
+    bool loading = false;
+    int wheelRemainder = 0;
+    bool showBoundary = false;
+    ULONGLONG boundaryUntil = 0;
+    Path preferences;
+    UINT themeIndex = 0;
+    Palette colors = themes[0];
+    void setTheme(UINT choice) {
+        themeIndex = choice < std::size(themes) ? choice : 0;
+        colors = themes[themeIndex];
+        BOOL dark = colors.dark;
+        COLORREF bg = nativeColor(colors.canvas), fg = nativeColor(colors.text);
+        DwmSetWindowAttribute(win, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+        DwmSetWindowAttribute(win, DWMWA_CAPTION_COLOR, &bg, sizeof(bg));
+        DwmSetWindowAttribute(win, DWMWA_TEXT_COLOR, &fg, sizeof(fg));
+        redraw();
+    }
+    Action infoMode = InfoAll;
+    bool hasInfo() const { return !full && !files.empty() && infoMode != InfoOff; }
+    std::mutex scanMutex;
+    List found;
+    UINT generation = 0;
+    std::stop_source scanStop;
+    std::vector<std::future<void>> scans;
+    ~App() {
+        scanStop.request_stop();
+        if (bigIcon)
+            DestroyIcon(bigIcon);
+        if (smallIcon)
+            DestroyIcon(smallIcon);
+    }
+    void redraw() { InvalidateRect(win, nullptr, FALSE); }
+    Loader detailLoader;
+    Picture tile;
+    Region wanted;
+    float bottom() const { return H - (full || files.empty() ? 0 : (hasInfo() ? 94 : 62) * dpi); }
+    Matrix3x2F view() const {
+        return Matrix3x2F::Translation(-float(pic->sourceWidth()) / 2, -float(pic->sourceHeight()) / 2) *
+               exifTransform(pic->orientation) * Matrix3x2F::Rotation(90.f * turns) *
+               Matrix3x2F::Scale(z * mx, z * my) * Matrix3x2F::Translation(W / 2 + dx, bottom() / 2 + dy);
+    }
+    Region visible() const {
+        if (!pic || pic->area.step <= 1 || z <= 1.f / pic->area.step || bottom() <= 0)
+            return {};
+        auto inverse = view();
+        if (!inverse.Invert())
+            return {};
+        // Quarter turns and reflections preserve axis-aligned rectangles.
+        auto a = inverse.TransformPoint(Point2F(0, 0)), b = inverse.TransformPoint(Point2F(W, bottom()));
+        auto bound = [](float v, UINT limit) { return UINT(std::clamp(double(v), 0., double(limit))); };
+        UINT left = bound(std::min(a.x, b.x), pic->sourceWidth());
+        UINT top = bound(std::min(a.y, b.y), pic->sourceHeight());
+        UINT right = bound(std::ceil(std::max(a.x, b.x)), pic->sourceWidth());
+        UINT low = bound(std::ceil(std::max(a.y, b.y)), pic->sourceHeight());
+        if (left >= right || top >= low)
+            return {};
+        UINT step = 1;
+        while (z * step <= .5f)
+            step *= 2;
+        // Align to JPEG MCU boundaries and keep a margin for small pans.
+        auto expand = [&](UINT start, UINT end, UINT limit) {
+            UINT block = 128 * step;
+            UINT from = start / block * block;
+            if (from >= block)
+                from -= block;
+            UINT to = std::min(limit, ((end + block - 1) / block + 1) * block);
+            return std::pair{from, to - from};
+        };
+        auto [x, w] = expand(left, right, pic->sourceWidth());
+        auto [y, h] = expand(top, low, pic->sourceHeight());
+        Region result{x, y, w, h, step};
+        while (uint64_t(result.cols()) * result.rows() > 16000000 ||
+               std::max(result.cols(), result.rows()) > 8192)
+            result.step *= 2;
+        if (result.step >= pic->area.step)
+            return {};
+        if (tile) {
+            auto r = tile->area;
+            if (r.step == result.step && r.x <= left && r.y <= top && r.x + r.w >= right && r.y + r.h >= low)
+                return r;
+        }
+        return result;
+    }
+    void schedule(Region next) {
+        if (next == wanted)
+            return;
+        detailLoader.clear();
+        KillTimer(win, 2);
+        wanted = next;
+        if (tile && tile->area != next) {
+            tile.reset();
+            g.detail.Reset();
+        }
+        if (next.w && !tile)
+            SetTimer(win, 2, 75, nullptr);
+    }
+    void welcome(HDC dc) {
+        // Do not create a graphics device or a full-size backing bitmap at idle.
+        int state = SaveDC(dc);
+        int cx = int(W / 2), cy = int(H / 2);
+        auto px = [&](int n) { return int(std::round(n * dpi)); };
+        auto box = [&](int l, int t, int r, int b) {
+            return RECT{cx + px(l), cy + px(t), cx + px(r), cy + px(b)};
+        };
+        SelectObject(dc, GetStockObject(NULL_PEN));
+        SelectObject(dc, GetStockObject(DC_BRUSH));
+        SetDCBrushColor(dc, nativeColor(colors.canvas));
+        RECT bounds{};
+        GetClientRect(win, &bounds);
+        FillRect(dc, &bounds, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        SetBkMode(dc, TRANSPARENT);
+        auto text = [&](LPCWSTR s, RECT r, int size, int weight, COLORREF color,
+                        LPCWSTR face = L"Microsoft YaHei UI") {
+            HFONT font =
+                CreateFontW(-px(size), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, face);
+            auto old = SelectObject(dc, font);
+            SetTextColor(dc, color);
+            DrawTextW(dc, s, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+            SelectObject(dc, old);
+            DeleteObject(font);
+        };
+        if (!files.empty()) {
+            if (!message.empty())
+                text(message.c_str(), box(-180, -20, 180, 20), 14, 400, nativeColor(colors.secondary));
+            RestoreDC(dc, state);
+            return;
+        }
+        auto panel = [&](RECT r, int radius, COLORREF color) {
+            SetDCBrushColor(dc, color);
+            RoundRect(dc, r.left, r.top, r.right, r.bottom, px(radius * 2), px(radius * 2));
+        };
+        int size = px(94);
+        auto icon = static_cast<HICON>(
+            LoadImage(GetModuleHandle(nullptr), MAKEINTRESOURCE(101), IMAGE_ICON, size, size, 0));
+        if (icon) {
+            DrawIconEx(dc, cx - size / 2, cy - px(115), icon, size, size, 0, nullptr, DI_NORMAL);
+            DestroyIcon(icon);
+        }
+        text(welcomeVerse(), box(-200, -17, 200, 18), 24, FW_NORMAL, nativeColor(colors.text), L"KaiTi");
+        if (!message.empty())
+            text(message.c_str(), box(-200, 20, 200, 47), 13, 400, nativeColor(colors.secondary));
+        panel(box(-165, 64, -6, 106), 13,
+              hover == 0 ? nativeColor(colors.highlight) : nativeColor(colors.accent));
+        text(L"打开图片", box(-165, 64, -6, 106), 14, 600, nativeColor(colors.onAccent));
+        panel(box(6, 64, 165, 106), 13, nativeColor(hover == 1 ? colors.hover : colors.panel));
+        text(L"打开文件夹", box(6, 64, 165, 106), 14, 600, nativeColor(colors.text));
+        RestoreDC(dc, state);
+    }
+    void info(float w, float b) {
+        // Measure whole fields so narrowing the window never leaves half a value.
+        wstring basic = pic->metadata.empty() ? L"" : pic->metadata.front();
+        basic +=
+            L"     " + std::to_wstring(pic->displayWidth()) + L" × " + std::to_wstring(pic->displayHeight());
+        auto measure = [&](const wstring &s) {
+            ComPtr<IDWriteTextLayout> layout;
+            if (FAILED(g.fonts->CreateTextLayout(s.data(), UINT(s.size()), g.body.Get(), 4096, 30, &layout)))
+                return 0.f;
+            DWRITE_TEXT_METRICS m{};
+            layout->GetMetrics(&m);
+            return std::ceil(m.width) + 2;
+        };
+        float first = measure(basic);
+        wstring extra;
+        if (infoMode == InfoAll)
+            for (size_t n = 1; n < pic->metadata.size(); ++n) {
+                auto next = extra + (extra.empty() ? L"" : L"    ·    ") + pic->metadata[n];
+                if (first + measure(next) + 56 <= w)
+                    extra = std::move(next);
+            }
+        float width = extra.empty() ? 0 : measure(extra) + 28;
+        float x = (w - first - width) / 2;
+        g.label(basic, RectF(x, b + 3, x + first, b + 33), colors.accent, g.body.Get());
+        if (width) {
+            g.rect(RectF(x + first + 13, b + 12, x + first + 14, b + 24), colors.hover);
+            g.label(extra, RectF(x + first + 28, b + 3, w - x, b + 33), colors.secondary, g.body.Get());
+        }
+    }
+    float iw() const { return float(turns % 2 ? pic->displayHeight() : pic->displayWidth()); }
+    float ih() const { return float(turns % 2 ? pic->displayWidth() : pic->displayHeight()); }
+    static Matrix3x2F exifTransform(UINT orientation) {
+        // Coordinates are centered on the bitmap before applying this transform.
+        switch (orientation) {
+        case 2:
+            return Matrix3x2F::Scale(-1, 1);
+        case 3:
+            return Matrix3x2F::Scale(-1, -1);
+        case 4:
+            return Matrix3x2F::Scale(1, -1);
+        case 5:
+            return Matrix3x2F(0, 1, 1, 0, 0, 0);
+        case 6:
+            return Matrix3x2F(0, 1, -1, 0, 0, 0);
+        case 7:
+            return Matrix3x2F(0, -1, -1, 0, 0, 0);
+        case 8:
+            return Matrix3x2F(0, -1, 1, 0, 0, 0);
+        default:
+            return Matrix3x2F::Identity();
+        }
+    }
+    void adapt() {
+        if (pic && fit && W > 0 && bottom() > 0) {
+            z = std::min(W / iw(), bottom() / ih());
+            dx = dy = 0;
+        }
+    }
+    void zoom(float value, float x, float y) {
+        if (!pic)
+            return;
+        float nz = std::clamp(value, 0.001f, 128.f);
+        dx = x - W / 2 - (x - W / 2 - dx) * nz / z;
+        dy = y - bottom() / 2 - (y - bottom() / 2 - dy) * nz / z;
+        fit = false;
+        z = nz;
+        redraw();
+    }
+    void title() {
+        wstring name = files.empty()
+                           ? L""
+                           : files[index].filename().wstring() + L"   ·   " + std::to_wstring(index + 1) +
+                                 L" / " + std::to_wstring(files.size()) + L"     —     ";
+        SetWindowText(win, (name + L"MyPic").c_str());
+    }
+    size_t wrapped(int delta) const {
+        const auto count = static_cast<long long>(files.size());
+        return size_t((static_cast<long long>(index) + delta % count + count) % count);
+    }
+    void navigate(int steps) {
+        if (!steps || files.size() < 2)
+            return;
+        auto next = wrapped(steps);
+        if (next == index)
+            return;
+        index = next;
+        request(steps > 0 ? 1 : -1);
+    }
+    void request(int direction = 0) {
+        KillTimer(win, 4);
+        boundaryUntil = 0;
+        showBoundary = direction && files.size() > 1 && (index == 0 || index + 1 == files.size());
+        schedule({});
+        hover = -1;
+        KillTimer(win, 1);
+        pic.reset();
+        g.bitmap.Reset();
+        frame = 0;
+        paused = false;
+        fit = true;
+        turns = 0;
+        mx = my = 1;
+        message.clear();
+        loading = true;
+        loadingSince = GetTickCount64();
+        SetTimer(win, 3, 500, nullptr);
+        if (files.empty()) {
+            loader.clear();
+            loader.trim();
+            g = Graphics{};
+            title();
+            redraw();
+            return;
+        }
+        List jobs{files[index]};
+        if (direction && files.size() > 1)
+            jobs.push_back(files[wrapped(direction)]);
+        RECT client{};
+        GetClientRect(win, &client);
+        loader.request(win, std::move(jobs), {}, SIZE{client.right, client.bottom - LONG(H - bottom())});
+        title();
+        redraw();
+    }
+    void open(Path path) {
+        wheelRemainder = 0;
+        std::error_code ec;
+        auto absolute = fs::absolute(path, ec);
+        if (!ec)
+            path = absolute.lexically_normal();
+        bool folder = fs::is_directory(path, ec);
+        if (folder)
+            files.clear();
+        else
+            files = {path};
+        index = 0;
+        request();
+        scanStop.request_stop();
+        scanStop = std::stop_source{};
+        std::erase_if(scans, [](auto &task) {
+            return task.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+        });
+        scans.push_back(std::async(std::launch::async,
+                                   [this, path, folder, id = ++generation, token = scanStop.get_token()] {
+                                       Apartment com;
+                                       List result;
+                                       bool error = false;
+                                       try {
+                                           result = folder ? folderImages(path, token) : browse(path, token);
+                                       } catch (...) {
+                                           error = true;
+                                       }
+                                       std::lock_guard guard(scanMutex);
+                                       if (!token.stop_requested()) {
+                                           found = std::move(result);
+                                           PostMessage(win, listed, id, error);
+                                       }
+                                   }));
+    }
+    void chooseFolder() {
+        ComPtr<IFileOpenDialog> dialog;
+        FILEOPENDIALOGOPTIONS options{};
+        if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(&dialog))) ||
+            FAILED(dialog->GetOptions(&options)) ||
+            FAILED(dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST |
+                                      FOS_NOCHANGEDIR))) {
+            MessageBox(win, L"无法打开文件夹选择器", L"MyPic", MB_ICONERROR);
+            return;
+        }
+        dialog->SetTitle(L"打开图片文件夹");
+        ComPtr<IShellItem> item;
+        PWSTR raw = nullptr;
+        if (SUCCEEDED(dialog->Show(win)) && SUCCEEDED(dialog->GetResult(&item)) &&
+            SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &raw))) {
+            Path path(raw);
+            CoTaskMemFree(raw);
+            open(path);
+        }
+    }
+    void choose() {
+        wchar_t path[32768]{};
+        OPENFILENAME dlg{sizeof(dlg)};
+        dlg.hwndOwner = win;
+        dlg.lpstrFile = path;
+        dlg.nMaxFile = 32768;
+        static const auto filter = [] {
+            wstring s = L"图片文件";
+            s.push_back(0);
+            for (auto ext : imageExtensions) {
+                s += L"*";
+                s += ext;
+                s += L";";
+            }
+            s.back() = 0;
+            s += L"所有文件";
+            s.push_back(0);
+            s += L"*.*";
+            s.push_back(0);
+            return s;
+        }();
+        dlg.lpstrFilter = filter.c_str();
+        dlg.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+        if (GetOpenFileName(&dlg))
+            open(path);
+    }
+    void fullscreen() {
+        full = !full;
+        if (full) {
+            GetWindowPlacement(win, &saved);
+            MONITORINFO info{sizeof(info)};
+            GetMonitorInfo(MonitorFromWindow(win, MONITOR_DEFAULTTONEAREST), &info);
+            auto r = info.rcMonitor;
+            SetWindowLongPtr(win, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+            SetWindowPos(win, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED);
+        } else {
+            SetWindowLongPtr(win, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+            SetWindowPlacement(win, &saved);
+            SetWindowPos(win, nullptr, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
+        }
+        adapt();
+        redraw();
+    }
+    void populateMenu(ActionsMenu &m) const {
+        auto root = m.root;
+        m.add(root, Open, L"打开图片…", L"\uEB9F", L"Ctrl+O");
+        m.add(root, OpenFolder, L"打开文件夹…", L"\uE8E5", L"Ctrl+Shift+O");
+        if (!files.empty()) {
+            m.separator();
+            m.add(root, Prev, L"上一张", L"\uE76B", L"←");
+            m.add(root, Next, L"下一张", L"\uE76C", L"→");
+            if (pic && pic->frames.size() > 1)
+                m.add(root, Pause, paused ? L"播放" : L"暂停", paused ? L"\uE768" : L"\uE769", L"空格");
+            auto scale = m.branch(L"缩放方式", L"\uE71E");
+            m.add(scale, Fit, L"适应窗口", L"\uE9A6", L"0");
+            m.add(scale, Actual, L"原始尺寸", L"", L"1");
+            m.add(scale, FitWidth, L"适应宽度", L"", L"W");
+            m.add(scale, FitHeight, L"适应高度", L"", L"H");
+            auto rotate = m.branch(L"旋转和翻转", L"\uE7AD");
+            m.add(rotate, Left, L"向左旋转", L"", L"L");
+            m.add(rotate, Right, L"向右旋转", L"", L"R");
+            m.add(rotate, Mirror, L"水平翻转", L"", L"X");
+            m.add(rotate, Vertical, L"垂直翻转", L"", L"Y");
+            m.separator();
+            m.add(root, Copy, L"复制文件路径", L"\uE8C8", L"Ctrl+C");
+            m.add(root, Locate, L"在资源管理器中显示", L"\uE838", L"Ctrl+E");
+            m.add(root, Properties, L"文件属性", L"\uE946", L"Alt+Enter");
+            m.add(root, Refresh, L"重新加载", L"\uE72C", L"F5");
+        }
+        m.separator();
+        constexpr LPCWSTR modes[] = {L"完整", L"精简", L"隐藏"};
+        auto infoMenu = m.branch(L"元信息", L"\uE8A5", modes[infoMode - InfoAll]);
+        m.add(infoMenu, InfoAll, L"显示元信息", L"", L"", infoMode == InfoAll);
+        m.add(infoMenu, InfoBasic, L"精简信息", L"", L"", infoMode == InfoBasic);
+        m.add(infoMenu, InfoOff, L"不显示元信息", L"", L"", infoMode == InfoOff);
+        auto themeName = wstring(colors.name);
+        auto choices = m.branch(L"颜色主题", L"\uE790", themeName.substr(0, themeName.find(L' ')).c_str());
+        for (UINT i = 0; i < std::size(themes); ++i)
+            m.add(choices, ThemeFirst + i, themes[i].name, L"", L"", i == themeIndex, themes[i].accent);
+        m.add(root, SetDefaults, L"重置默认打开方式…", L"\uE713");
+        m.add(root, Full, full ? L"退出全屏" : L"全屏", full ? L"\uE73F" : L"\uE740", L"F11");
+    }
+    bool trackingMenu = false;
+    void menu() {
+        if (trackingMenu)
+            return;
+        ActionsMenu m(colors, GetDpiForWindow(win));
+        populateMenu(m);
+        POINT p;
+        GetCursorPos(&p);
+        int anchorIndex = hover;
+        bool fromToolbar = anchorIndex >= 0 && !files.empty() && buttons[anchorIndex].action == More;
+        hover = -1;
+        redraw();
+        UINT flags = TPM_RETURNCMD | TPM_RIGHTBUTTON;
+        if (fromToolbar) {
+            auto anchor = button(anchorIndex);
+            p = {LONG((anchor.left + anchor.right) * dpi / 2), LONG((anchor.top - 8) * dpi)};
+            ClientToScreen(win, &p);
+            flags |= TPM_BOTTOMALIGN | TPM_CENTERALIGN;
+        }
+        trackingMenu = true;
+        int result = TrackPopupMenuEx(m.root, flags, p.x, p.y, win, nullptr);
+        trackingMenu = false;
+        if (result)
+            action(Action(result));
+    }
+    void timer() {
+        KillTimer(win, 1);
+        if (W && H && pic && pic->frames.size() > 1 && !paused)
+            SetTimer(win, 1, pic->frames[frame].delay, nullptr);
+    }
+    bool deleting = false;
+    bool (*confirmDelete)(HWND, const Path &) = nullptr;
+    void (*reportDeleteFailure)(HWND) = nullptr;
+    void deleteCurrent() {
+        if (!pic || loading || deleting || files.empty())
+            return;
+        const auto path = files[index];
+        deleting = true;
+        std::error_code ec;
+        auto stamp = fs::last_write_time(path, ec);
+        bool confirmed =
+            confirmDelete ? confirmDelete(win, path) : RecycleDialog(win, colors, path).show(win);
+        if (!confirmed) {
+            deleting = false;
+            return;
+        }
+        bool unchanged = !ec && fs::last_write_time(path, ec) == stamp && !ec;
+        if (!unchanged || files.empty() || !same(files[index], path) || !recycleFile(win, path)) {
+            if (reportDeleteFailure)
+                reportDeleteFailure(win);
+            else
+                RecycleDialog(win, colors, path, true).show(win);
+            deleting = false;
+            return;
+        }
+        deleting = false;
+        scanStop.request_stop();
+        ++generation;
+        loader.trim();
+        files.erase(files.begin() + index);
+        if (index && index == files.size())
+            --index;
+        wheelRemainder = 0;
+        request();
+        if (files.empty()) {
+            KillTimer(win, 3);
+            loading = false;
+        }
+    }
+    void action(Action a) {
+        if (a == SetDefaults)
+            return configureDefaults(win);
+        if (a == Recycle)
+            return deleteCurrent();
+        if (a >= ThemeFirst && a <= ThemeLast) {
+            setTheme(a - ThemeFirst);
+            if (!preferences.empty())
+                WritePrivateProfileStringW(L"View", L"Theme", std::to_wstring(themeIndex).c_str(),
+                                           preferences.c_str());
+            return;
+        }
+        if (a >= InfoAll && a <= InfoOff) {
+            infoMode = a;
+            if (!preferences.empty())
+                WritePrivateProfileStringW(L"View", L"Metadata", std::to_wstring(a - InfoAll).c_str(),
+                                           preferences.c_str());
+            adapt();
+            redraw();
+            return;
+        }
+        if (a == Open)
+            return choose();
+        if (a == OpenFolder)
+            return chooseFolder();
+        if (a == Full)
+            return fullscreen();
+        if (a == More)
+            return menu();
+        if (files.empty())
+            return;
+        auto path = files[index];
+        switch (a) {
+        case Prev:
+            return navigate(-1);
+        case Next:
+            return navigate(1);
+        case Refresh:
+            open(path);
+            return;
+        case Locate: {
+            auto pidl = ILCreateFromPath(path.c_str());
+            if (pidl) {
+                SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
+                ILFree(pidl);
+            }
+            return;
+        }
+        case Properties: {
+            SHELLEXECUTEINFO exec{sizeof(exec)};
+            exec.fMask = SEE_MASK_INVOKEIDLIST;
+            exec.hwnd = win;
+            exec.lpVerb = L"properties";
+            exec.lpFile = path.c_str();
+            exec.nShow = SW_SHOW;
+            ShellExecuteEx(&exec);
+            return;
+        }
+        case Copy: {
+            if (OpenClipboard(win)) {
+                size_t bytes = (path.native().size() + 1) * sizeof(wchar_t);
+                auto mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+                if (auto ptr = GlobalLock(mem)) {
+                    memcpy(ptr, path.c_str(), bytes);
+                    GlobalUnlock(mem);
+                    EmptyClipboard();
+                    if (SetClipboardData(CF_UNICODETEXT, mem))
+                        mem = nullptr;
+                }
+                if (mem)
+                    GlobalFree(mem);
+                CloseClipboard();
+            }
+            return;
+        }
+        default:
+            break;
+        }
+        if (!pic)
+            return;
+        switch (a) {
+        case Fit:
+            fit = true;
+            break;
+        case FitWidth:
+        case FitHeight:
+        case Actual:
+            fit = false;
+            dx = dy = 0;
+            z = a == Actual ? 1 : a == FitWidth ? W / iw() : bottom() / ih();
+            break;
+        case Minus:
+        case Plus:
+            return zoom(z * (a == Plus ? 1.25f : .8f), W / 2, bottom() / 2);
+        case Left:
+        case Right:
+            turns = (turns + (a == Right ? 1 : 3)) % 4;
+            std::swap(mx, my);
+            break;
+        case Mirror:
+            mx = -mx;
+            break;
+        case Vertical:
+            my = -my;
+            break;
+        case Pause:
+            paused = !paused;
+            timer();
+            break;
+        default:
+            break;
+        }
+        adapt();
+        redraw();
+    }
+
+    float unit() const { return std::min(42.f, (W / dpi - 24) / 11.25f); }
+    D2D1_RECT_F button(int i) const {
+        float u = unit(), x = W / dpi / 2 - 5.625f * u;
+        x += u * (i + (i > 2 ? .75f : 0) + (i >= 4 ? .5f : 0) + (i >= 6 ? .4f : 0) + (i >= 8 ? .6f : 0));
+        return RectF(x, H / dpi - 49, x + u * (buttons[i].action == Actual ? 1.75f : 1), H / dpi - 13);
+    }
+    int hit(float x, float y) const {
+        if (files.empty()) {
+            float offset = (x - W / 2) / dpi;
+            if (std::abs(offset) < 6 || std::abs(offset) > 165 || y < H / 2 + 64 * dpi ||
+                y >= H / 2 + 106 * dpi)
+                return -1;
+            return offset < 0 ? 0 : 1;
+        }
+        if (!full)
+            for (int i = 0; i < buttonCount; i++) {
+                auto r = button(i);
+                if (x >= r.left * dpi && x < r.right * dpi && y >= r.top * dpi && y < r.bottom * dpi)
+                    return i;
+            }
+        return -1;
+    }
+    void toolbar(float w, float b) {
+        float h = H / dpi;
+        g.rect(RectF(0, b, w, h), colors.canvas);
+        if (pic && hasInfo())
+            info(w, b);
+        auto base = Matrix3x2F::Scale(dpi, dpi);
+        for (auto group : {std::pair{0, 3}, std::pair{4, 5}, std::pair{6, 7}, std::pair{8, 8}}) {
+            auto l = button(group.first), r = button(group.second);
+            g.rect(RectF(l.left - 3, l.top - 3, r.right + 3, l.bottom + 3), colors.panel, 14);
+        }
+        for (int i = 0; i < buttonCount; i++) {
+            auto r = button(i);
+            Action cmd = buttons[i].action;
+            bool selected = pic && ((cmd == Fit && fit) || (cmd == Actual && !fit && z == 1));
+            bool muted = !pic && cmd != Full && cmd != More;
+            if (selected || hover == i)
+                g.rect(RectF(r.left + 1, r.top, r.right - 1, r.bottom),
+                       selected ? colors.accent : colors.hover, 11);
+            UINT color = selected         ? colors.onAccent
+                         : muted          ? colors.muted
+                         : cmd == Recycle ? (colors.dark ? 0xff9099 : 0xb52539)
+                         : cmd == Actual  ? colors.accent
+                                          : colors.text;
+            if (cmd == Actual) {
+                wstring s = pic ? std::to_wstring(int(std::round(z * 100))) + L"%" : L"1:1";
+                g.label(s, r, color, g.body.Get());
+                continue;
+            }
+            auto center = Matrix3x2F::Translation((r.left + r.right) / 2, (r.top + r.bottom) / 2) * base;
+            g.dc->SetTransform(center);
+            g.brush->SetColor(ColorF(color));
+            auto line = [&](float x, float y, float a, float c) {
+                g.dc->DrawLine(Point2F(x, y), Point2F(a, c), g.brush.Get(), 1.65f);
+            };
+            if (cmd == Minus || cmd == Plus) {
+                line(-6, 0, 6, 0);
+                if (cmd == Plus)
+                    line(0, -6, 0, 6);
+            } else if (cmd == Fit || cmd == Full) {
+                for (float a : {-1.f, 1.f})
+                    for (float c : {-1.f, 1.f}) {
+                        line(7 * a, 7 * c, 7 * a, 3 * c);
+                        line(7 * a, 7 * c, 3 * a, 7 * c);
+                    }
+                if (cmd == Fit)
+                    g.dc->FillRectangle(RectF(-3, -2, 3, 2), g.brush.Get());
+            } else if (cmd == More) {
+                for (float a : {-6.f, 0.f, 6.f})
+                    g.dc->FillEllipse(Ellipse(Point2F(a, 0), 1.5f, 1.5f), g.brush.Get());
+            } else {
+                if (cmd == Left)
+                    g.dc->SetTransform(Matrix3x2F::Scale(-1, 1) * center);
+                g.label(buttons[i].icon, RectF(-15, -16, 15, 16), color, g.icons.Get());
+            }
+            g.dc->SetTransform(base);
+        }
+        if (hover >= 0) {
+            auto r = button(hover);
+            float x = std::clamp((r.left + r.right) / 2, 84.f, std::max(84.f, w - 84));
+            auto tip = RectF(x - 79, b - 43, x + 79, b - 9);
+            g.rect(tip, colors.hover, 9);
+            g.label(buttons[hover].name, tip, colors.text, g.body.Get());
+        }
+    }
+    void paint() {
+        if (!W || !H)
+            return;
+        // Keep one device across mixed directories. Switching it for every
+        // animated file can leave large driver allocations resident.
+        bool useGpu = W * H > 2600000;
+        if (g.dc && useGpu != g.gpuRequested) {
+            schedule({});
+            g = Graphics{};
+        }
+        if (!g.dc)
+            g.init(win, UINT(W), UINT(H), useGpu);
+        g.resize(UINT(W), UINT(H));
+        auto dc = g.dc.Get();
+        bool tooLarge = pic && std::max(pic->width, pic->height) > dc->GetMaximumBitmapSize();
+        if (pic && !g.bitmap && !tooLarge) {
+            auto props =
+                BitmapProperties(PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+            check(dc->CreateBitmap(SizeU(pic->width, pic->height), pic->frames[frame].pixels.data(),
+                                   pic->width * 4, &props, &g.bitmap));
+        }
+        schedule(visible());
+        if (tile && !g.detail) {
+            auto props =
+                BitmapProperties(PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+            check(dc->CreateBitmap(SizeU(tile->width, tile->height), tile->frames[0].pixels.data(),
+                                   tile->width * 4, &props, &g.detail));
+            // The render target owns the only retained copy of this tile.
+            tile->frames.clear();
+        }
+        dc->BeginDraw();
+        dc->Clear(ColorF(full ? 0x000000 : colors.canvas));
+        float w = W / dpi, b = bottom() / dpi;
+        auto base = Matrix3x2F::Scale(dpi, dpi);
+        if (pic && g.bitmap) {
+            dc->SetTransform(view());
+            bool sharp = tile && tile->area == wanted && g.detail;
+            auto area =
+                sharp ? tile->area : Region{0, 0, pic->sourceWidth(), pic->sourceHeight(), pic->area.step};
+            auto dest = RectF(float(area.x), float(area.y), float(area.x + area.w), float(area.y + area.h));
+            float scale = z * area.step;
+            auto image = sharp ? g.detail.Get() : g.bitmap.Get();
+            if (g.accelerated && scale < 1)
+                g.accelerated->DrawBitmap(image, &dest, 1.f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                                          nullptr);
+            else
+                dc->DrawBitmap(image, &dest, 1.f,
+                               scale == 1 ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                                          : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        } else {
+            dc->SetTransform(base);
+            if (tooLarge || !message.empty())
+                g.label(tooLarge ? L"图片尺寸超过显卡纹理上限" : message, RectF(0, 0, w, b), colors.secondary,
+                        g.body.Get());
+        }
+        dc->SetTransform(base);
+        if (!full)
+            toolbar(w, b);
+        if (boundaryUntil > GetTickCount64()) {
+            auto tip = RectF(w / 2 - 62, 18, w / 2 + 62, 54);
+            g.rect(tip, colors.panel, 18);
+            g.label(index == 0 ? L"已到第一张" : L"已到最后一张", tip, colors.text, g.body.Get());
+        }
+        check(dc->EndDraw());
+        if (g.swap)
+            check(g.swap->Present(1, 0));
+    }
+    LRESULT handle(UINT msg, WPARAM wp, LPARAM lp) {
+        POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        switch (msg) {
+        case WM_MEASUREITEM: {
+            auto &d = *reinterpret_cast<MEASUREITEMSTRUCT *>(lp);
+            if (!trackingMenu || d.CtlType != ODT_MENU || !d.itemData)
+                break;
+            ActionsMenu::measure(d);
+            return TRUE;
+        }
+        case WM_DRAWITEM: {
+            auto &d = *reinterpret_cast<DRAWITEMSTRUCT *>(lp);
+            if (!trackingMenu || d.CtlType != ODT_MENU || !d.itemData)
+                break;
+            ActionsMenu::render(d);
+            return TRUE;
+        }
+        case WM_CREATE: {
+            setWindowIcons(GetDpiForWindow(win));
+            wchar_t exe[32768]{};
+            if (GetModuleFileName(nullptr, exe, 32768)) {
+                preferences = Path(exe).replace_extension(L".ini");
+                auto mode = GetPrivateProfileIntW(L"View", L"Metadata", 0, preferences.c_str());
+                if (mode <= 2)
+                    infoMode = Action(InfoAll + mode);
+            }
+            dpi = GetDpiForWindow(win) / 96.f;
+            setTheme(preferences.empty() ? 0
+                                         : GetPrivateProfileIntW(L"View", L"Theme", 0, preferences.c_str()));
+            DragAcceptFiles(win, TRUE);
+            return 0;
+        }
+        case WM_DROPFILES: {
+            auto drop = HDROP(wp);
+            wchar_t path[32768]{};
+            DragQueryFile(drop, 0, path, 32768);
+            DragFinish(drop);
+            if (*path)
+                open(path);
+            return 0;
+        }
+        case listed: {
+            std::lock_guard guard(scanMutex);
+            if (wp != generation)
+                return 0;
+            if (files.empty()) {
+                if (found.empty()) {
+                    KillTimer(win, 3);
+                    loading = false;
+                    message = lp ? L"无法读取此文件夹" : L"此文件夹中没有支持的图片";
+                    redraw();
+                } else {
+                    files = std::move(found);
+                    index = 0;
+                    request();
+                }
+            } else {
+                auto it = std::find_if(found.begin(), found.end(),
+                                       [&](auto &path) { return same(path, files[index]); });
+                if (it != found.end()) {
+                    index = it - found.begin();
+                    files = std::move(found);
+                    title();
+                    redraw();
+                }
+            }
+            return 0;
+        }
+        case loaded: {
+            HRESULT hr;
+            if (loader.take(UINT(wp), pic, hr)) {
+                loading = false;
+                if (showBoundary) {
+                    boundaryUntil = GetTickCount64() + 1200;
+                    SetTimer(win, 4, 1200, nullptr);
+                }
+                if (IsIconic(win))
+                    loader.trim();
+                KillTimer(win, 3);
+                frame = 0;
+                g.bitmap.Reset();
+                message = pic                   ? L""
+                          : hr == E_OUTOFMEMORY ? L"图片或动画超出解码内存限制"
+                                                : L"无法打开图片，请检查文件或系统解码器";
+                adapt();
+                timer();
+                redraw();
+            }
+            return 0;
+        }
+        case detailed: {
+            HRESULT hr;
+            Picture result;
+            if (detailLoader.take(UINT(wp), result, hr) && result && result->area == wanted) {
+                tile = std::move(result);
+                g.detail.Reset();
+                redraw();
+            }
+            return 0;
+        }
+        case WM_TIMER:
+            if (wp == 4) {
+                if (GetTickCount64() >= boundaryUntil) {
+                    KillTimer(win, 4);
+                    boundaryUntil = 0;
+                    redraw();
+                }
+                return 0;
+            }
+            if (wp == 3) {
+                if (loading && GetTickCount64() - loadingSince >= 500) {
+                    message = L"正在加载…";
+                    KillTimer(win, 3);
+                    redraw();
+                }
+                return 0;
+            }
+            if (wp == 2) {
+                KillTimer(win, 2);
+                if (pic && wanted.w)
+                    detailLoader.request(win, {files[index]}, wanted);
+                return 0;
+            }
+            if (pic && !paused && pic->frames.size() > 1) {
+                frame = (frame + 1) % UINT(pic->frames.size());
+                if (g.bitmap && FAILED(g.bitmap->CopyFromMemory(nullptr, pic->frames[frame].pixels.data(),
+                                                                pic->width * 4)))
+                    g.bitmap.Reset();
+                timer();
+                redraw();
+            }
+            return 0;
+        case WM_GETMINMAXINFO:
+            reinterpret_cast<MINMAXINFO *>(lp)->ptMinTrackSize = {LONG(448 * dpi), LONG(320 * dpi)};
+            return 0;
+        case WM_DPICHANGED: {
+            setWindowIcons(HIWORD(wp));
+            dpi = HIWORD(wp) / 96.f;
+            auto r = reinterpret_cast<RECT *>(lp);
+            SetWindowPos(win, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER);
+            return 0;
+        }
+        case WM_SIZE:
+            W = LOWORD(lp);
+            H = HIWORD(lp);
+            if (wp == SIZE_MINIMIZED) {
+                schedule({});
+                loader.trim();
+                g = Graphics{};
+                KillTimer(win, 1);
+                return 0;
+            }
+            if (!g.dc)
+                timer();
+            adapt();
+            redraw();
+            return 0;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            BeginPaint(win, &ps);
+            try {
+                if (files.empty() || (!pic && loading && !g.dc))
+                    welcome(ps.hdc);
+                else
+                    paint();
+            } catch (HRESULT hr) {
+                schedule({});
+                g = Graphics{};
+                if (hr == D2DERR_RECREATE_TARGET || hr == DXGI_ERROR_DEVICE_REMOVED ||
+                    hr == DXGI_ERROR_DEVICE_RESET)
+                    redraw();
+                else {
+                    wchar_t buf[100];
+                    swprintf_s(buf, L"绘制失败 0x%08X", unsigned(hr));
+                    SetWindowText(win, buf);
+                }
+            }
+            EndPaint(win, &ps);
+            return 0;
+        }
+        case WM_MOUSEWHEEL: {
+            int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            if (GET_KEYSTATE_WPARAM(wp) & MK_CONTROL) {
+                wheelRemainder = 0;
+                ScreenToClient(win, &p);
+                zoom(z * std::pow(1.25f, float(delta) / WHEEL_DELTA), float(p.x), float(p.y));
+            } else if (files.size() > 1) {
+                wheelRemainder += delta;
+                int steps = wheelRemainder / WHEEL_DELTA;
+                wheelRemainder %= WHEEL_DELTA;
+                navigate(-steps);
+            }
+            return 0;
+        }
+        case WM_LBUTTONDBLCLK:
+            if (p.y < bottom()) {
+                if (pic)
+                    fullscreen();
+                return 0;
+            }
+            [[fallthrough]];
+        case WM_LBUTTONDOWN: {
+            int i = hit(float(p.x), float(p.y));
+            if (i >= 0)
+                action(files.empty() ? (i == 1 ? OpenFolder : Open) : buttons[i].action);
+            else if (pic && p.y < bottom()) {
+                drag = true;
+                last = p;
+                SetCapture(win);
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP:
+            if (drag)
+                ReleaseCapture();
+            return 0;
+        case WM_CAPTURECHANGED:
+            drag = false;
+            return 0;
+        case WM_MOUSEMOVE: {
+            if (drag) {
+                dx += p.x - last.x;
+                dy += p.y - last.y;
+                last = p;
+                fit = false;
+                redraw();
+            }
+            int i = hit(float(p.x), float(p.y));
+            if (i >= 0)
+                SetCursor(LoadCursor(nullptr, IDC_HAND));
+            if (i != hover) {
+                hover = i;
+                redraw();
+                TRACKMOUSEEVENT e{sizeof(e), TME_LEAVE, win, 0};
+                TrackMouseEvent(&e);
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            hover = -1;
+            redraw();
+            return 0;
+        case WM_CONTEXTMENU:
+            menu();
+            return 0;
+        case WM_SYSKEYDOWN:
+            if (wp == VK_RETURN) {
+                action(Properties);
+                return 0;
+            }
+            break;
+        case WM_KEYDOWN:
+            if (GetKeyState(VK_CONTROL) < 0) {
+                if (wp == 'O')
+                    action(GetKeyState(VK_SHIFT) < 0 ? OpenFolder : Open);
+                if (wp == 'E')
+                    action(Locate);
+                if (wp == 'C')
+                    action(Copy);
+                return 0;
+            }
+            switch (wp) {
+            case VK_DELETE:
+                if (!(lp & (1LL << 30)))
+                    action(Recycle);
+                break;
+            case VK_ESCAPE:
+                if (full)
+                    fullscreen();
+                else
+                    DestroyWindow(win);
+                break;
+            case VK_F11:
+            case VK_RETURN:
+                fullscreen();
+                break;
+            case VK_LEFT:
+            case VK_PRIOR:
+                action(Prev);
+                break;
+            case VK_RIGHT:
+            case VK_NEXT:
+                action(Next);
+                break;
+            case VK_HOME:
+                if (index != 0) {
+                    index = 0;
+                    request(1);
+                }
+                break;
+            case VK_END:
+                if (index + 1 < files.size()) {
+                    index = files.size() - 1;
+                    request(-1);
+                }
+                break;
+            case VK_SPACE:
+                action(Pause);
+                break;
+            case VK_F5:
+                action(Refresh);
+                break;
+            case 'X':
+                action(Mirror);
+                break;
+            case 'Y':
+                action(Vertical);
+                break;
+            case 'W':
+                action(FitWidth);
+                break;
+            case 'H':
+                action(FitHeight);
+                break;
+            case 'R':
+                action(Right);
+                break;
+            case 'L':
+                action(Left);
+                break;
+            case '0':
+                action(Fit);
+                break;
+            case '1':
+                action(Actual);
+                break;
+            case VK_ADD:
+            case VK_OEM_PLUS:
+                action(Plus);
+                break;
+            case VK_SUBTRACT:
+            case VK_OEM_MINUS:
+                action(Minus);
+                break;
+            }
+            return 0;
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+        }
+        return DefWindowProc(win, msg, wp, lp);
+    }
+};
+
+static LRESULT CALLBACK windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto app = reinterpret_cast<App *>(GetWindowLongPtr(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        app = static_cast<App *>(reinterpret_cast<CREATESTRUCT *>(lp)->lpCreateParams);
+        app->win = hwnd;
+        SetWindowLongPtr(hwnd, GWLP_USERDATA, LONG_PTR(app));
+    }
+    return app ? app->handle(msg, wp, lp) : DefWindowProc(hwnd, msg, wp, lp);
+}
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    Apartment com;
+    SetCurrentProcessExplicitAppUserModelID(L"MyPic.Desktop.Viewer");
+    App app;
+    WNDCLASSEX wc{sizeof(WNDCLASSEX)};
+    wc.style = CS_DBLCLKS;
+    wc.hInstance = instance;
+    wc.lpfnWndProc = windowProc;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.lpszClassName = L"MyPic.Window";
+    wc.hIcon =
+        static_cast<HICON>(LoadImage(instance, MAKEINTRESOURCE(101), IMAGE_ICON, GetSystemMetrics(SM_CXICON),
+                                     GetSystemMetrics(SM_CYICON), LR_SHARED));
+    wc.hIconSm = static_cast<HICON>(LoadImage(instance, MAKEINTRESOURCE(101), IMAGE_ICON,
+                                              GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
+                                              LR_SHARED));
+    if (!RegisterClassEx(&wc))
+        return 1;
+    HWND hwnd = CreateWindow(wc.lpszClassName, L"MyPic", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+                             1120, 760, nullptr, nullptr, instance, &app);
+    if (!hwnd)
+        return 2;
+    int argc = 0;
+    auto argv = CommandLineToArgvW(GetCommandLine(), &argc);
+    if (argc > 1)
+        app.open(argv[1]);
+    LocalFree(argv);
+    ShowWindow(hwnd, show);
+    MSG msg;
+    while (GetMessage(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);
+    }
+    return 0;
+}
