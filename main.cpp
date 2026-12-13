@@ -5,14 +5,17 @@
 #include "recycle.h"
 #include "themes.h"
 #include "verses.h"
+#include "welcome.h"
 #include <cmath>
 #include <commdlg.h>
 #include <dwmapi.h>
 #include <future>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <utility>
 #include <windowsx.h>
 
+constexpr UINT wheelSteps[] = {10, 25, 40, 55, 70};
 enum Action {
     Open = 1,
     Prev,
@@ -40,6 +43,8 @@ enum Action {
     InfoAll,
     InfoBasic,
     InfoOff,
+    WheelFirst,
+    WheelLast = WheelFirst + int(std::size(wheelSteps)) - 1,
     ThemeFirst = 100,
     ThemeLast = ThemeFirst + int(std::size(themes)) - 1
 };
@@ -82,6 +87,7 @@ struct App {
     Loader loader;
     List files;
     size_t index = 0;
+    size_t displayedIndex = 0;
     Picture pic;
     UINT frame = 0;
     bool paused = false, full = false, drag = false, fit = true;
@@ -93,6 +99,11 @@ struct App {
     ULONGLONG loadingSince = 0;
     bool loading = false;
     int wheelRemainder = 0;
+    UINT wheelStep = 25;
+    static constexpr UINT wheelQuietMs = 65;
+    int wheelDirection = 0;
+    ULONGLONG wheelDue = 0;
+    bool wheelBurst = false;
     bool showBoundary = false;
     ULONGLONG boundaryUntil = 0;
     Path preferences;
@@ -128,7 +139,22 @@ struct App {
         InvalidateRect(win, nullptr, FALSE);
     }
     RECT controlsRect() const { return {0, std::max(0L, LONG(bottom() - 46 * dpi)), LONG(W), LONG(H)}; }
-    void redrawHover() {
+    WelcomeSurface welcomeMark;
+    RECT welcomeButton(int i) const {
+        auto px = [&](int n) { return int(std::round(n * dpi)); };
+        int cx = int(W / 2), cy = int(H / 2);
+        int top = message.empty() ? 72 : 80;
+        return {cx + px(i ? -1 : -139), cy + px(top), cx + px(i ? 139 : -13), cy + px(top + 38)};
+    }
+    void redrawHover(int previous) {
+        if (files.empty()) {
+            for (int i : {previous, hover})
+                if (i == 0 || i == 1) {
+                    auto r = welcomeButton(i);
+                    InvalidateRect(win, &r, FALSE);
+                }
+            return;
+        }
         if (!pic || !g.compact || full)
             return redraw();
         auto rect = controlsRect();
@@ -206,49 +232,72 @@ struct App {
         auto box = [&](int l, int t, int r, int b) {
             return RECT{cx + px(l), cy + px(t), cx + px(r), cy + px(b)};
         };
-        SelectObject(dc, GetStockObject(NULL_PEN));
-        SelectObject(dc, GetStockObject(DC_BRUSH));
         SetDCBrushColor(dc, nativeColor(colors.canvas));
         RECT bounds{};
         GetClientRect(win, &bounds);
-        FillRect(dc, &bounds, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-        SetBkMode(dc, TRANSPARENT);
-        auto text = [&](LPCWSTR s, RECT r, int size, int weight, COLORREF color,
+        auto text = [&](HDC target, LPCWSTR s, RECT r, int size, int weight, COLORREF color,
                         LPCWSTR face = L"Microsoft YaHei UI") {
             HFONT font =
                 CreateFontW(-px(size), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, face);
-            auto old = SelectObject(dc, font);
-            SetTextColor(dc, color);
-            DrawTextW(dc, s, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
-            SelectObject(dc, old);
+            auto old = SelectObject(target, font);
+            SetBkMode(target, TRANSPARENT);
+            SetTextColor(target, color);
+            DrawTextW(target, s, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+            SelectObject(target, old);
             DeleteObject(font);
         };
+        auto background = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
         if (!files.empty()) {
+            FillRect(dc, &bounds, background);
             if (!message.empty())
-                text(message.c_str(), box(-180, -20, 180, 20), 14, 400, nativeColor(colors.secondary));
+                text(dc, message.c_str(), box(-180, -20, 180, 20), 14, 400, nativeColor(colors.secondary));
             RestoreDC(dc, state);
             return;
         }
-        auto panel = [&](RECT r, int radius, COLORREF color) {
-            SetDCBrushColor(dc, color);
-            RoundRect(dc, r.left, r.top, r.right, r.bottom, px(radius * 2), px(radius * 2));
-        };
-        int size = px(94);
-        auto icon = static_cast<HICON>(
-            LoadImage(GetModuleHandle(nullptr), MAKEINTRESOURCE(101), IMAGE_ICON, size, size, 0));
-        if (icon) {
-            DrawIconEx(dc, cx - size / 2, cy - px(115), icon, size, size, 0, nullptr, DI_NORMAL);
-            DestroyIcon(icon);
+        for (int i = 0; i < 2; ++i) {
+            RECT r = welcomeButton(i);
+            if (!RectVisible(dc, &r))
+                continue;
+            int w = r.right - r.left, h = r.bottom - r.top;
+            bool hot = hover == i;
+            UINT fill = hot ? colors.hover : colors.panel;
+            auto label = i ? L"打开文件夹" : L"打开图片";
+            auto ink = nativeColor(hot ? colors.text : colors.secondary);
+            WelcomeSurface button;
+            if (button.create(w, h)) {
+                button.rounded(h / 2, fill, colors.canvas);
+                const int inset = px(22);
+                text(button.dc, i ? L"\uE8B7" : L"\uEB9F", {inset, 0, inset + px(18), h}, 16, FW_NORMAL,
+                     nativeColor(hot ? colors.accent : colors.secondary), L"Segoe Fluent Icons");
+                text(button.dc, label, {inset + px(26), 0, w - inset, h}, 14, FW_NORMAL, ink);
+                BitBlt(dc, r.left, r.top, w, h, button.dc, 0, 0, SRCCOPY);
+            } else {
+                SetDCBrushColor(dc, nativeColor(fill));
+                FillRect(dc, &r, background);
+                SetDCBrushColor(dc, nativeColor(colors.canvas));
+                text(dc, label, r, 14, FW_SEMIBOLD, ink);
+            }
+            ExcludeClipRect(dc, r.left, r.top, r.right, r.bottom);
         }
-        text(welcomeVerse(), box(-200, -17, 200, 18), 24, FW_NORMAL, nativeColor(colors.text), L"KaiTi");
-        if (!message.empty())
-            text(message.c_str(), box(-200, 20, 200, 47), 13, 400, nativeColor(colors.secondary));
-        panel(box(-165, 64, -6, 106), 13,
-              hover == 0 ? nativeColor(colors.highlight) : nativeColor(colors.accent));
-        text(L"打开图片", box(-165, 64, -6, 106), 14, 600, nativeColor(colors.onAccent));
-        panel(box(6, 64, 165, 106), 13, nativeColor(hover == 1 ? colors.hover : colors.panel));
-        text(L"打开文件夹", box(6, 64, 165, 106), 14, 600, nativeColor(colors.text));
+        RECT remaining{};
+        if (GetClipBox(dc, &remaining) != NULLREGION) {
+            FillRect(dc, &bounds, background);
+            int side = std::clamp(cy - px(8), px(72), px(144));
+            int left = cx - side / 2, top = cy + px(4) - side;
+            RECT mark{left, top, left + side, top + side};
+            if (RectVisible(dc, &mark)) {
+                if (welcomeMark.loadMark(side))
+                    AlphaBlend(dc, left, top, side, side, welcomeMark.dc, 0, 0, side, side,
+                               {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA});
+                else
+                    DrawIconEx(dc, left, top, bigIcon, side, side, 0, nullptr, DI_NORMAL);
+            }
+            text(dc, welcomeVerse(), box(-200, 13, 200, 48), 24, FW_NORMAL, nativeColor(colors.text),
+                 L"KaiTi");
+            if (!message.empty())
+                text(dc, message.c_str(), box(-200, 49, 200, 74), 13, 400, nativeColor(colors.secondary));
+        }
         RestoreDC(dc, state);
     }
     struct InfoLayout {
@@ -346,24 +395,17 @@ struct App {
         const auto count = static_cast<long long>(files.size());
         return size_t((static_cast<long long>(index) + delta % count + count) % count);
     }
-    void navigate(int steps) {
+    void navigate(int steps, bool wheel = false) {
         if (!steps || files.size() < 2)
             return;
         auto next = wrapped(steps);
         if (next == index)
             return;
         index = next;
-        request(steps > 0 ? 1 : -1);
+        request(steps > 0 ? 1 : -1, wheel, std::abs(steps) > 1);
     }
-    void request(int direction = 0) {
-        bool burst = direction && loading;
-        KillTimer(win, 4);
-        boundaryUntil = 0;
-        showBoundary = direction && files.size() > 1 && (index == 0 || index + 1 == files.size());
+    void resetView() {
         schedule({});
-        hover = -1;
-        KillTimer(win, 1);
-        pic.reset();
         infoLayout = {};
         g.bitmap.Reset();
         frame = 0;
@@ -371,11 +413,31 @@ struct App {
         fit = true;
         turns = 0;
         mx = my = 1;
-        message.clear();
+    }
+    void request(int direction = 0, bool wheel = false, bool multi = false) {
+        bool burst = direction && (loading || multi);
+        bool holding = direction && (pic || !message.empty());
+        KillTimer(win, 5);
+        wheelDirection = 0;
+        KillTimer(win, 4);
+        boundaryUntil = 0;
+        showBoundary = direction && files.size() > 1 && (index == 0 || index + 1 == files.size());
+        hover = -1;
+        KillTimer(win, 1);
+        KillTimer(win, 2);
+        detailLoader.clear();
+        if (!holding) {
+            pic.reset();
+            resetView();
+        }
+        bool hadNotice = pic && !message.empty();
+        if (!holding || pic)
+            message.clear();
         loading = true;
         loadingSince = GetTickCount64();
-        SetTimer(win, 3, 500, nullptr);
+        KillTimer(win, 3);
         if (files.empty()) {
+            SetTimer(win, 3, 500, nullptr);
             loader.clear();
             loader.trim();
             g = Graphics{};
@@ -383,6 +445,38 @@ struct App {
             redraw();
             return;
         }
+        // Retain the displayed bitmap, zoom, title and metadata until the
+        // matching decode completes. No intermediate blank paint.
+        if (!holding && !wheel) {
+            title();
+            redraw();
+        } else if (hadNotice) {
+            redraw();
+        }
+        if (wheel) {
+            loader.clear();
+            wheelDirection = direction;
+            wheelBurst = burst;
+            wheelDue = loadingSince + wheelQuietMs;
+            if (SetTimer(win, 5, wheelQuietMs, nullptr))
+                return;
+            wheelDirection = 0;
+        }
+        loadTarget(direction, burst, wheel);
+    }
+    void loadTarget(int direction, bool burst, bool wheel) {
+        if (direction && pic && index == displayedIndex) {
+            loader.clear();
+            loading = false;
+            if (!tile)
+                schedule({});
+            timer();
+            redraw();
+            return;
+        }
+        loadingSince = GetTickCount64();
+        SetTimer(win, 3, 500, nullptr);
+        welcomeMark.clear();
         List jobs{files[index]};
         // At either end the user may stop, reverse or wrap. Don't decode
         // across the boundary until they actually choose to keep going.
@@ -391,9 +485,7 @@ struct App {
         RECT client{};
         GetClientRect(win, &client);
         loader.request(win, std::move(jobs), {}, SIZE{client.right, client.bottom - LONG(H - bottom())},
-                       burst);
-        title();
-        redraw();
+                       burst && !wheel);
     }
     void open(Path path) {
         wheelRemainder = 0;
@@ -526,6 +618,10 @@ struct App {
         m.add(infoMenu, InfoAll, L"显示元信息", L"", L"", infoMode == InfoAll);
         m.add(infoMenu, InfoBasic, L"精简信息", L"", L"", infoMode == InfoBasic);
         m.add(infoMenu, InfoOff, L"不显示元信息", L"", L"", infoMode == InfoOff);
+        auto steps = m.branch(L"Ctrl + 滚轮缩放", L"\uE8A3", (std::to_wstring(wheelStep) + L"%").c_str());
+        for (UINT i = 0; i < std::size(wheelSteps); ++i)
+            m.add(steps, WheelFirst + i, (std::to_wstring(wheelSteps[i]) + L"%").c_str(), L"",
+                  wheelSteps[i] == 25 ? L"默认" : L"", wheelStep == wheelSteps[i]);
         auto themeName = wstring(colors.name);
         auto choices = m.branch(L"颜色主题", L"\uE790", themeName.substr(0, themeName.find(L' ')).c_str());
         for (UINT i = 0; i < std::size(themes); ++i)
@@ -607,6 +703,13 @@ struct App {
             return configureDefaults(win);
         if (a == Recycle)
             return deleteCurrent();
+        if (a >= WheelFirst && a <= WheelLast) {
+            wheelStep = wheelSteps[a - WheelFirst];
+            if (!preferences.empty())
+                WritePrivateProfileStringW(L"View", L"WheelZoomPercent", std::to_wstring(wheelStep).c_str(),
+                                           preferences.c_str());
+            return;
+        }
         if (a >= ThemeFirst && a <= ThemeLast) {
             setTheme(a - ThemeFirst);
             if (!preferences.empty())
@@ -633,7 +736,7 @@ struct App {
             return menu();
         if (files.empty())
             return;
-        auto path = files[index];
+        auto path = files[loading && pic ? displayedIndex : index];
         switch (a) {
         case Prev:
             return navigate(-1);
@@ -726,11 +829,12 @@ struct App {
     }
     int hit(float x, float y) const {
         if (files.empty()) {
-            float offset = (x - W / 2) / dpi;
-            if (std::abs(offset) < 6 || std::abs(offset) > 165 || y < H / 2 + 64 * dpi ||
-                y >= H / 2 + 106 * dpi)
-                return -1;
-            return offset < 0 ? 0 : 1;
+            for (int i = 0; i < 2; ++i) {
+                auto r = welcomeButton(i);
+                if (PtInRect(&r, {LONG(x), LONG(y)}))
+                    return i;
+            }
+            return -1;
         }
         if (!full)
             for (int i = 0; i < buttonCount; i++) {
@@ -824,7 +928,8 @@ struct App {
         bool tooLarge = pic && std::max(pic->width, pic->height) > dc->GetMaximumBitmapSize();
         if (pic && !g.bitmap && !tooLarge)
             g.sharedStill = g.upload(pic, frame, g.bitmap);
-        schedule(visible());
+        if (!loading)
+            schedule(visible());
         if (tile && !g.detail) {
             // Shared tiles need the original pixels; uploaded tiles do not.
             if (!g.upload(tile, 0, g.detail))
@@ -862,7 +967,11 @@ struct App {
         dc->SetTransform(base);
         if (!full)
             toolbar(w, b);
-        if (boundaryUntil > GetTickCount64()) {
+        if (pic && loading && !message.empty()) {
+            auto tip = RectF(w / 2 - 62, 18, w / 2 + 62, 54);
+            g.rect(tip, colors.panel, 18);
+            g.label(message, tip, colors.text, g.body.Get());
+        } else if (boundaryUntil > GetTickCount64()) {
             auto tip = RectF(w / 2 - 62, 18, w / 2 + 62, 54);
             g.rect(tip, colors.panel, 18);
             g.label(index == 0 ? L"已到第一张" : L"已到最后一张", tip, colors.text, g.body.Get());
@@ -895,6 +1004,9 @@ struct App {
             wchar_t exe[32768]{};
             if (GetModuleFileName(nullptr, exe, 32768)) {
                 preferences = Path(exe).replace_extension(L".ini");
+                auto step = GetPrivateProfileIntW(L"View", L"WheelZoomPercent", 25, preferences.c_str());
+                if (std::find(std::begin(wheelSteps), std::end(wheelSteps), step) != std::end(wheelSteps))
+                    wheelStep = step;
                 auto mode = GetPrivateProfileIntW(L"View", L"Metadata", 0, preferences.c_str());
                 if (mode <= 2)
                     infoMode = Action(InfoAll + mode);
@@ -935,6 +1047,8 @@ struct App {
                 if (it != found.end()) {
                     index = it - found.begin();
                     files = std::move(found);
+                    if (pic)
+                        displayedIndex = index;
                     title();
                     redraw();
                 }
@@ -945,6 +1059,9 @@ struct App {
             HRESULT hr;
             if (loader.take(UINT(wp), pic, hr)) {
                 loading = false;
+                resetView();
+                displayedIndex = index;
+                title();
                 if (showBoundary) {
                     boundaryUntil = GetTickCount64() + 1200;
                     SetTimer(win, 4, 1200, nullptr);
@@ -952,8 +1069,6 @@ struct App {
                 if (IsIconic(win))
                     loader.trim();
                 KillTimer(win, 3);
-                frame = 0;
-                g.bitmap.Reset();
                 message = pic                   ? L""
                           : hr == E_OUTOFMEMORY ? L"图片或动画超出解码内存限制"
                                                 : L"无法打开图片，请检查文件或系统解码器";
@@ -974,6 +1089,18 @@ struct App {
             return 0;
         }
         case WM_TIMER:
+            if (wp == 5) {
+                KillTimer(win, 5);
+                if (!wheelDirection)
+                    return 0;
+                auto now = GetTickCount64();
+                if (now < wheelDue && SetTimer(win, 5, UINT(wheelDue - now), nullptr))
+                    return 0;
+                int direction = wheelDirection;
+                wheelDirection = 0;
+                loadTarget(direction, wheelBurst, true);
+                return 0;
+            }
             if (wp == 4) {
                 if (GetTickCount64() >= boundaryUntil) {
                     KillTimer(win, 4);
@@ -983,7 +1110,7 @@ struct App {
                 return 0;
             }
             if (wp == 3) {
-                if (loading && GetTickCount64() - loadingSince >= 500) {
+                if (loading && !wheelDirection && GetTickCount64() - loadingSince >= 500) {
                     message = L"正在加载…";
                     KillTimer(win, 3);
                     redraw();
@@ -992,11 +1119,11 @@ struct App {
             }
             if (wp == 2) {
                 KillTimer(win, 2);
-                if (pic && wanted.w)
+                if (!loading && pic && wanted.w)
                     detailLoader.request(win, {files[index]}, wanted);
                 return 0;
             }
-            if (pic && !paused && pic->frames.size() > 1) {
+            if (!loading && pic && !paused && pic->frames.size() > 1) {
                 frame = (frame + 1) % UINT(pic->frames.size());
                 if (g.bitmap && FAILED(g.bitmap->CopyFromMemory(nullptr, pic->frames[frame].pixels.data(),
                                                                 pic->width * 4)))
@@ -1019,6 +1146,7 @@ struct App {
             W = LOWORD(lp);
             H = HIWORD(lp);
             if (wp == SIZE_MINIMIZED) {
+                welcomeMark.clear();
                 schedule({});
                 loader.trim();
                 g = Graphics{};
@@ -1058,12 +1186,20 @@ struct App {
             if (GET_KEYSTATE_WPARAM(wp) & MK_CONTROL) {
                 wheelRemainder = 0;
                 ScreenToClient(win, &p);
-                zoom(z * std::pow(1.25f, float(delta) / WHEEL_DELTA), float(p.x), float(p.y));
+                zoom(z * std::pow(1.f + wheelStep / 100.f, float(delta) / WHEEL_DELTA), float(p.x),
+                     float(p.y));
             } else if (files.size() > 1) {
                 wheelRemainder += delta;
                 int steps = wheelRemainder / WHEEL_DELTA;
                 wheelRemainder %= WHEEL_DELTA;
-                navigate(-steps);
+                if (!steps && wheelDirection) {
+                    // A precision wheel can send several sub-detents per step.
+                    // Keep the same target but wait for the gesture to finish.
+                    wheelDue = GetTickCount64() + wheelQuietMs;
+                    wheelBurst = true;
+                } else {
+                    navigate(-steps, true);
+                }
             }
             return 0;
         }
@@ -1104,8 +1240,9 @@ struct App {
             if (i >= 0)
                 SetCursor(LoadCursor(nullptr, IDC_HAND));
             if (i != hover) {
+                int previous = hover;
                 hover = i;
-                redrawHover();
+                redrawHover(previous);
                 TRACKMOUSEEVENT e{sizeof(e), TME_LEAVE, win, 0};
                 TrackMouseEvent(&e);
             }
@@ -1114,8 +1251,7 @@ struct App {
         case WM_MOUSELEAVE:
             if (hover == -1)
                 return 0;
-            hover = -1;
-            redrawHover();
+            redrawHover(std::exchange(hover, -1));
             return 0;
         case WM_CONTEXTMENU:
             menu();

@@ -6,7 +6,7 @@ set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT ViewerApp)
 target_compile_features(ViewerApp PRIVATE cxx_std_20)
 target_compile_definitions(ViewerApp PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(ViewerApp PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4;/permissive-;/EHsc>")
-target_link_libraries(ViewerApp PRIVATE windowscodecs d2d1 dwrite d3d11 dxgi dwmapi shlwapi shell32 ole32 oleaut32 uuid comdlg32 gdi32)
+target_link_libraries(ViewerApp PRIVATE windowscodecs d2d1 dwrite d3d11 dxgi dwmapi shlwapi shell32 ole32 oleaut32 uuid comdlg32 gdi32 msimg32)
 
 target_include_directories(ViewerApp SYSTEM PRIVATE deps/include)
 target_link_directories(ViewerApp PRIVATE deps/lib)

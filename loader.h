@@ -75,6 +75,9 @@ class Loader {
                 dropAhead();
                 if (!result) {
                     try {
+#ifdef MYPIC_TEST
+                        ++decodeStarts;
+#endif
                         result = decode(path, token, area, bounds, speculative);
                     } catch (HRESULT error) {
                         hr = error;
@@ -111,6 +114,9 @@ class Loader {
     UINT serial = 0;
 
   public:
+#ifdef MYPIC_TEST
+    std::atomic_uint decodeStarts{0};
+#endif
     size_t prefetchedBytes() const { return aheadBytes.load(); }
     void trim() {
         std::lock_guard guard(mutex);

@@ -1,4 +1,5 @@
 # Rebuild the native icon from the landscape mark at each target resolution.
+param([switch]$WelcomeOnly)
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName PresentationCore,WindowsBase
 function New-Gradient($a,$b) {
@@ -60,6 +61,8 @@ function New-IconFrame([int]$size) {
     $png.Save($mem)
     return ,$mem.ToArray()
 }
+[IO.File]::WriteAllBytes("$PSScriptRoot/welcome.png",(New-IconFrame 576))
+if ($WelcomeOnly) { return }
 $sizes=16,20,24,32,40,48,64,80,96,128,256
 $frames=@{}
 foreach($size in $sizes){$frames[$size]=New-IconFrame $size}

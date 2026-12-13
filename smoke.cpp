@@ -1,3 +1,4 @@
+#define MYPIC_TEST
 #include "main.cpp"
 #include <fstream>
 #include <iostream>
@@ -84,6 +85,40 @@ static bool edgeTest(App &app, RECT r) {
             ok &= GetPixel(dc, r.right - 1, y) == bg;
     }
     app.colors = saved;
+    auto savedDpi = app.dpi;
+    for (float d : {1.f, 1.25f, 1.5f, 2.f}) {
+        app.dpi = d;
+        app.welcome(dc);
+        ok &= app.welcomeMark.bitmap && app.welcomeMark.width == int(144 * d);
+        auto cached = app.welcomeMark.bitmap;
+        for (int i = 0; i < 2; ++i) {
+            auto b = app.welcomeButton(i);
+            auto fill = nativeColor(app.colors.panel);
+            auto bg = nativeColor(app.colors.canvas);
+            int mixed = 0;
+            for (int y = 0; y < int(13 * d); ++y)
+                for (int x = 0; x < int(13 * d); ++x) {
+                    auto c = GetPixel(dc, b.left + x, b.top + y);
+                    if (c != bg && c != fill)
+                        ++mixed;
+                }
+            ok &= mixed >= 8 && app.hit(float(b.left + 20), float(b.top + 20)) == i;
+            int state = SaveDC(dc);
+            IntersectClipRect(dc, b.left, b.top, b.right, b.bottom);
+            app.hover = i;
+            app.welcome(dc);
+            ok &= app.welcomeMark.bitmap == cached &&
+                  GetPixel(dc, (b.left + b.right) / 2, b.top + 4) == nativeColor(app.colors.hover);
+            app.hover = -1;
+            app.welcome(dc);
+            ok &= GetPixel(dc, (b.left + b.right) / 2, b.top + 4) == fill;
+            RestoreDC(dc, state);
+        }
+    }
+    app.dpi = savedDpi;
+    app.welcome(dc);
+    if (ok)
+        std::cout << "Welcome mark, antialiased corners and button hover at 100-200% PASS" << std::endl;
     SelectObject(dc, old);
     DeleteObject(bitmap);
     DeleteDC(dc);
@@ -128,7 +163,7 @@ static bool popupTest(App &app, const Path &path) {
             m.draw(dc, {0, y, 264, y + height}, row, i == 1);
             y += height;
         }
-        if (branches != 4)
+        if (branches != 5)
             return false;
         for (bool failure : {false, true}) {
             RecycleDialog prompt(owner, app.colors, path, failure);
@@ -261,8 +296,9 @@ int wmain(int argc, wchar_t **argv) {
         }
         std::cout << "Embedded icons PASS" << std::endl;
         if (app.preferences.parent_path().filename().wstring().starts_with(L"theme-check-")) {
-            if (app.themeIndex != 0)
+            if (app.themeIndex != 0 || app.wheelStep != 25)
                 return 27;
+            app.action(WheelLast);
             app.action(Action(ThemeFirst + 3));
             if (GetPrivateProfileIntW(L"View", L"Theme", 0, app.preferences.c_str()) != 3)
                 return 28;
@@ -308,7 +344,7 @@ int wmain(int argc, wchar_t **argv) {
         if (!popupTest(app, fs::absolute(argv[1])))
             return 75;
         if (app.preferences.parent_path().filename().wstring().starts_with(L"theme-check-") &&
-            app.themeIndex != 3)
+            (app.themeIndex != 3 || app.wheelStep != 70))
             return 29;
         app.preferences.clear();
         app.setTheme(999);
@@ -496,7 +532,7 @@ int wmain(int argc, wchar_t **argv) {
             app.files[app.index] != dir / L"2.gif")
             return 68;
         app.action(Next);
-        if (!wait([&] { return bool(app.pic); }))
+        if (!wait([&] { return !app.loading && bool(app.pic); }))
             return 69;
         expected = dir / L"3.gif";
         SendMessage(hwnd, WM_KEYDOWN, VK_DELETE, 0);
@@ -540,7 +576,7 @@ int wmain(int argc, wchar_t **argv) {
         for (int pass = 0; pass < 4; ++pass) {
             for (size_t i = 1; i < app.files.size(); ++i) {
                 app.action(pass % 2 ? Prev : Next);
-                if (!wait([&] { return bool(app.pic); }))
+                if (!wait([&] { return !app.loading && bool(app.pic); }))
                     return 41;
                 app.paint();
                 settle(130);
@@ -551,10 +587,10 @@ int wmain(int argc, wchar_t **argv) {
         settle(3300);
         memory("idle");
         app.action(Next);
-        if (!wait([&] { return bool(app.pic); }))
+        if (!wait([&] { return !app.loading && bool(app.pic); }))
             return 42;
         app.action(Next);
-        if (!wait([&] { return bool(app.pic); }))
+        if (!wait([&] { return !app.loading && bool(app.pic); }))
             return 43;
         app.paint();
         settle(500);
@@ -569,14 +605,25 @@ int wmain(int argc, wchar_t **argv) {
         std::cout << "Idle cache release PASS" << std::endl;
         cpu = cpuUs();
         auto initial = app.index;
-        for (int i = 0; i < 30; ++i) {
-            app.action(Next);
+        auto oldImage = app.pic;
+        auto oldBitmap = app.g.bitmap;
+        auto starts = app.loader.decodeStarts.load();
+        constexpr int ticks = 31;
+        for (int i = 0; i < ticks; ++i) {
+            SendMessage(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, WORD(-WHEEL_DELTA)), 0);
             settle(20);
+            if (!app.loading || app.pic != oldImage || app.g.bitmap.Get() != oldBitmap.Get() ||
+                app.displayedIndex != initial || app.loader.decodeStarts != starts)
+                return 84;
         }
-        if (!wait([&] { return !app.loading; }) || !app.pic || app.index != (initial + 30) % app.files.size())
+        if (!wait([&] { return !app.loading; }) || !app.pic ||
+            app.index != (initial + ticks) % app.files.size() || app.displayedIndex != app.index)
             return 83;
         app.paint();
         settle(350);
+        std::cout << "31 wheel ticks, decode starts " << app.loader.decodeStarts - starts << std::endl;
+        if (app.loader.decodeStarts != starts + 1)
+            return 85;
         std::cout << "rapid CPU us " << cpuUs() - cpu << std::endl;
         DestroyWindow(hwnd);
         return 0;
@@ -624,16 +671,35 @@ int wmain(int argc, wchar_t **argv) {
             SendMessage(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(modifiers, WORD(delta)), MAKELPARAM(p.x, p.y));
         };
         float original = app.z;
-        wheel(120, MK_CONTROL);
-        if (app.index != 0 || std::abs(app.z / original - 1.25f) > 0.00001f)
-            return 46;
-        wheel(-120, MK_CONTROL);
-        if (app.index != 0 || std::abs(app.z / original - 1.f) > 0.00001f)
-            return 57;
+        app.preferences.clear();
+        for (UINT i = 0; i < std::size(wheelSteps); ++i) {
+            app.action(Action(WheelFirst + i));
+            ActionsMenu menu(app.colors, 96);
+            app.populateMenu(menu);
+            for (UINT j = 0; j < std::size(wheelSteps); ++j) {
+                auto state = GetMenuState(menu.root, WheelFirst + j, MF_BYCOMMAND);
+                if (state == UINT(-1) || bool(state & MF_CHECKED) != (i == j))
+                    return 89;
+            }
+            wheel(120, MK_CONTROL);
+            if (app.index != 0 || std::abs(app.z / original - (1.10f + i * .15f)) > 0.00001f)
+                return 46;
+            wheel(-120, MK_CONTROL);
+            if (app.index != 0 || std::abs(app.z / original - 1.f) > 0.00001f)
+                return 57;
+        }
+        std::cout << "Five Ctrl+wheel steps and menu selection PASS" << std::endl;
         wheel(-60);
         if (app.index != 0)
             return 47;
+        app.paint();
+        auto previous = app.pic;
+        auto previousBitmap = app.g.bitmap;
         wheel(-60);
+        app.paint();
+        if (!previous || !previousBitmap || app.pic != previous ||
+            app.g.bitmap.Get() != previousBitmap.Get() || app.displayedIndex != 0 || !app.loading)
+            return 86;
         if (!wait([&] { return !app.loading; }) || app.index != 1 || app.boundaryUntil)
             return 48;
         wheel(120);
@@ -656,8 +722,18 @@ int wmain(int argc, wchar_t **argv) {
         if (!wait([&] { return !app.loading; }) || app.index != 0)
             return 54;
         std::cout << "Wheel zoom, loop and timed boundary notices PASS" << std::endl;
+        app.paint();
+        previous = app.pic;
+        previousBitmap = app.g.bitmap;
+        auto starts = app.loader.decodeStarts.load();
+        wheel(-120);
+        wheel(120);
+        if (!wait([&] { return !app.loading; }) || app.pic != previous ||
+            app.g.bitmap.Get() != previousBitmap.Get() || app.loader.decodeStarts != starts)
+            return 87;
         for (auto name : {L"1.jpg", L"2.webp", L"10.png", L"11.gif"}) {
-            if (!wait([&] { return bool(app.pic); }) || app.files[app.index].filename() != name)
+            if (!wait([&] { return !app.loading && bool(app.pic); }) ||
+                app.files[app.index].filename() != name)
                 return 4;
             std::wcout << name << L" " << app.pic->width << L"x" << app.pic->height << L" frames "
                        << app.pic->frames.size() << std::endl;
@@ -674,12 +750,16 @@ int wmain(int argc, wchar_t **argv) {
         }
         if (!wait([&] { return app.message.find(L"无法") != wstring::npos; }))
             return 7;
+        auto error = app.message;
+        wheel(-120);
+        if (app.message != error || !wait([&] { return !app.loading; }) || !app.pic || app.index != 0)
+            return 88;
         for (int i = 0; i < 30; i++) {
             app.action(Prev);
             app.action(Next);
         }
         SendMessage(hwnd, WM_KEYDOWN, VK_HOME, 0);
-        if (!wait([&] { return bool(app.pic); }) || app.index != 0)
+        if (!wait([&] { return !app.loading && bool(app.pic); }) || app.index != 0)
             return 8;
         app.paint();
         std::cout << "PASS" << std::endl;
