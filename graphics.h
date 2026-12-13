@@ -4,7 +4,47 @@
 #include <d3d11.h>
 #include <dwrite.h>
 #include <dxgi1_2.h>
+#include <wincodec.h>
+#include <wrl/implements.h>
 using namespace D2D1;
+
+// Software Direct2D can read the decoder's BGRA storage in place. The lock
+// owns the image until Direct2D releases it, even across a navigation event.
+class StillLock final
+    : public Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+                                          IWICBitmapLock> {
+    Picture image;
+
+  public:
+    explicit StillLock(Picture source) : image(std::move(source)) {}
+    HRESULT STDMETHODCALLTYPE GetSize(UINT *w, UINT *h) override {
+        if (!w || !h)
+            return E_POINTER;
+        *w = image->width;
+        *h = image->height;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetStride(UINT *stride) override {
+        if (!stride)
+            return E_POINTER;
+        *stride = image->width * 4;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetDataPointer(UINT *size, BYTE **data) override {
+        if (!size || !data)
+            return E_POINTER;
+        auto &bytes = image->frames.front().pixels;
+        *size = UINT(bytes.size());
+        *data = bytes.data();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetPixelFormat(WICPixelFormatGUID *format) override {
+        if (!format)
+            return E_POINTER;
+        *format = GUID_WICPixelFormat32bppPBGRA;
+        return S_OK;
+    }
+};
 
 struct Graphics {
     ComPtr<IDXGISwapChain1> swap;
@@ -19,6 +59,20 @@ struct Graphics {
     ComPtr<IDWriteTextFormat> body, icons;
     UINT width = 0, height = 0;
     bool gpuRequested = false;
+    bool sharedStill = false;
+    bool upload(const Picture &source, UINT frame, ComPtr<ID2D1Bitmap> &dest) {
+        auto props = BitmapProperties(PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        if (compact && source->frames.size() == 1) {
+            ComPtr<IWICBitmapLock> pixels = Microsoft::WRL::Make<StillLock>(source);
+            if (pixels &&
+                SUCCEEDED(dc->CreateSharedBitmap(__uuidof(IWICBitmapLock), pixels.Get(), &props, &dest))) {
+                return true;
+            }
+        }
+        check(dc->CreateBitmap(SizeU(source->width, source->height), source->frames[frame].pixels.data(),
+                               source->width * 4, &props, &dest));
+        return false;
+    }
     void initGpu(HWND window) {
         ComPtr<ID3D11Device> gpu;
         for (auto driver : {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP}) {
@@ -59,7 +113,9 @@ struct Graphics {
                 D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                 PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96, 96);
             if (SUCCEEDED(factory->CreateHwndRenderTarget(
-                    props, HwndRenderTargetProperties(window, SizeU(w, h)), &compact))) {
+                    props,
+                    HwndRenderTargetProperties(window, SizeU(w, h), D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS),
+                    &compact))) {
                 dc = compact;
                 width = w;
                 height = h;

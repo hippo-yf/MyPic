@@ -20,6 +20,8 @@ class Loader {
     List pending;
     Region region;
     SIZE viewport{};
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point notBefore{};
     bool trimRequested = false;
     HWND window{};
     std::jthread worker;
@@ -28,11 +30,22 @@ class Loader {
         while (!end.stop_requested()) {
             std::unique_lock lock(mutex);
             auto hasWork = [&] { return trimRequested || !pending.empty(); };
-            if (ahead.image && !ready.wait_for(lock, end, std::chrono::seconds(2), hasWork)) {
+            if (ahead.image && !ready.wait_for(lock, end, std::chrono::milliseconds(900), hasWork)) {
                 dropAhead();
                 continue;
             }
             if (!ready.wait(lock, end, hasWork))
+                return;
+            // Only superseded navigation waits for a quiet gap. Stop waiting
+            // periodically even when a key stays down or the wheel keeps moving.
+            auto limit = Clock::now() + std::chrono::milliseconds(140);
+            while (!trimRequested && !pending.empty() && !end.stop_requested() &&
+                   Clock::now() < std::min(limit, notBefore)) {
+                auto id = serial;
+                auto until = std::min(limit, notBefore);
+                ready.wait_until(lock, end, until, [&] { return serial != id || trimRequested; });
+            }
+            if (end.stop_requested())
                 return;
             if (trimRequested) {
                 dropAhead();
@@ -53,7 +66,8 @@ class Loader {
                 }
                 auto &path = jobs[i];
                 std::error_code ec;
-                auto stamp = fs::last_write_time(path, ec);
+                auto stamp =
+                    (speculative || ahead.image) ? fs::last_write_time(path, ec) : fs::file_time_type{};
                 Picture result;
                 HRESULT hr = S_OK;
                 if (!ec && ahead.image && same(ahead.path, path) && ahead.stamp == stamp)
@@ -69,7 +83,13 @@ class Loader {
                     }
                 }
                 if (speculative) {
-                    if (result && !token.stop_requested() && result->frames.size() == 1) {
+                    // If navigation caught up while decoding, hand the completed
+                    // preview to the next request instead of decoding it twice.
+                    std::lock_guard guard(mutex);
+                    bool caughtUp = !pending.empty() && same(pending.front(), path) &&
+                                    bounds.cx == viewport.cx && bounds.cy == viewport.cy;
+                    if (result && !ec && !trimRequested && (!token.stop_requested() || caughtUp) &&
+                        result->frames.size() == 1) {
                         ahead = {path, std::move(result), stamp};
                         aheadBytes = ahead.image->size();
                     }
@@ -105,11 +125,13 @@ class Loader {
         cancel.request_stop();
         pending.clear();
         output.reset();
+        ready.notify_one();
     }
-    void request(HWND hwnd, List jobs, Region area = {}, SIZE bounds = {}) {
+    void request(HWND hwnd, List jobs, Region area = {}, SIZE bounds = {}, bool burst = false) {
         std::lock_guard guard(mutex);
         region = area;
         viewport = bounds;
+        notBefore = burst ? Clock::now() + std::chrono::milliseconds(42) : Clock::time_point{};
         window = hwnd;
         if (!worker.joinable())
             worker = std::jthread([this](auto stop) { run(stop); });

@@ -122,7 +122,18 @@ struct App {
         if (smallIcon)
             DestroyIcon(smallIcon);
     }
-    void redraw() { InvalidateRect(win, nullptr, FALSE); }
+    bool fullPaint = true;
+    void redraw() {
+        fullPaint = true;
+        InvalidateRect(win, nullptr, FALSE);
+    }
+    RECT controlsRect() const { return {0, std::max(0L, LONG(bottom() - 46 * dpi)), LONG(W), LONG(H)}; }
+    void redrawHover() {
+        if (!pic || !g.compact || full)
+            return redraw();
+        auto rect = controlsRect();
+        InvalidateRect(win, &rect, FALSE);
+    }
     Loader detailLoader;
     Picture tile;
     Region wanted;
@@ -152,7 +163,7 @@ struct App {
             step *= 2;
         // Align to JPEG MCU boundaries and keep a margin for small pans.
         auto expand = [&](UINT start, UINT end, UINT limit) {
-            UINT block = 128 * step;
+            UINT block = 64 * step;
             UINT from = start / block * block;
             if (from >= block)
                 from -= block;
@@ -240,9 +251,18 @@ struct App {
         text(L"打开文件夹", box(6, 64, 165, 106), 14, 600, nativeColor(colors.text));
         RestoreDC(dc, state);
     }
-    void info(float w, float b) {
+    struct InfoLayout {
+        float available = -1, first = 0, width = 0;
+        Action mode = InfoOff;
+        wstring basic, extra;
+    } infoLayout;
+    void measureInfo(float w) {
+        infoLayout = {};
+        infoLayout.available = w;
+        infoLayout.mode = infoMode;
         // Measure whole fields so narrowing the window never leaves half a value.
-        wstring basic = pic->metadata.empty() ? L"" : pic->metadata.front();
+        auto &basic = infoLayout.basic;
+        basic = pic->metadata.empty() ? L"" : pic->metadata.front();
         basic +=
             L"     " + std::to_wstring(pic->displayWidth()) + L" × " + std::to_wstring(pic->displayHeight());
         auto measure = [&](const wstring &s) {
@@ -253,15 +273,22 @@ struct App {
             layout->GetMetrics(&m);
             return std::ceil(m.width) + 2;
         };
-        float first = measure(basic);
-        wstring extra;
+        float first = infoLayout.first = measure(basic);
+        auto &extra = infoLayout.extra;
         if (infoMode == InfoAll)
             for (size_t n = 1; n < pic->metadata.size(); ++n) {
                 auto next = extra + (extra.empty() ? L"" : L"    ·    ") + pic->metadata[n];
-                if (first + measure(next) + 56 <= w)
+                auto length = measure(next);
+                if (first + length + 56 <= w) {
                     extra = std::move(next);
+                    infoLayout.width = length + 28;
+                }
             }
-        float width = extra.empty() ? 0 : measure(extra) + 28;
+    }
+    void info(float w, float b) {
+        if (infoLayout.available != w || infoLayout.mode != infoMode)
+            measureInfo(w);
+        const auto &[available, first, width, mode, basic, extra] = infoLayout;
         float x = (w - first - width) / 2;
         g.label(basic, RectF(x, b + 3, x + first, b + 33), colors.accent, g.body.Get());
         if (width) {
@@ -329,6 +356,7 @@ struct App {
         request(steps > 0 ? 1 : -1);
     }
     void request(int direction = 0) {
+        bool burst = direction && loading;
         KillTimer(win, 4);
         boundaryUntil = 0;
         showBoundary = direction && files.size() > 1 && (index == 0 || index + 1 == files.size());
@@ -336,6 +364,7 @@ struct App {
         hover = -1;
         KillTimer(win, 1);
         pic.reset();
+        infoLayout = {};
         g.bitmap.Reset();
         frame = 0;
         paused = false;
@@ -355,11 +384,14 @@ struct App {
             return;
         }
         List jobs{files[index]};
-        if (direction && files.size() > 1)
+        // At either end the user may stop, reverse or wrap. Don't decode
+        // across the boundary until they actually choose to keep going.
+        if (direction && !burst && !showBoundary && files.size() > 1)
             jobs.push_back(files[wrapped(direction)]);
         RECT client{};
         GetClientRect(win, &client);
-        loader.request(win, std::move(jobs), {}, SIZE{client.right, client.bottom - LONG(H - bottom())});
+        loader.request(win, std::move(jobs), {}, SIZE{client.right, client.bottom - LONG(H - bottom())},
+                       burst);
         title();
         redraw();
     }
@@ -772,11 +804,14 @@ struct App {
             g.label(buttons[hover].name, tip, colors.text, g.body.Get());
         }
     }
-    void paint() {
+    void paint(const RECT *dirty = nullptr) {
         if (!W || !H)
             return;
         // Keep one device across mixed directories. Switching it for every
         // animated file can leave large driver allocations resident.
+        bool partial = dirty && !fullPaint && g.compact && pic && g.bitmap && !full &&
+                       dirty->top >= controlsRect().top && g.width == UINT(W) && g.height == UINT(H);
+        fullPaint = false;
         bool useGpu = W * H > 2600000;
         if (g.dc && useGpu != g.gpuRequested) {
             schedule({});
@@ -787,22 +822,19 @@ struct App {
         g.resize(UINT(W), UINT(H));
         auto dc = g.dc.Get();
         bool tooLarge = pic && std::max(pic->width, pic->height) > dc->GetMaximumBitmapSize();
-        if (pic && !g.bitmap && !tooLarge) {
-            auto props =
-                BitmapProperties(PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-            check(dc->CreateBitmap(SizeU(pic->width, pic->height), pic->frames[frame].pixels.data(),
-                                   pic->width * 4, &props, &g.bitmap));
-        }
+        if (pic && !g.bitmap && !tooLarge)
+            g.sharedStill = g.upload(pic, frame, g.bitmap);
         schedule(visible());
         if (tile && !g.detail) {
-            auto props =
-                BitmapProperties(PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-            check(dc->CreateBitmap(SizeU(tile->width, tile->height), tile->frames[0].pixels.data(),
-                                   tile->width * 4, &props, &g.detail));
-            // The render target owns the only retained copy of this tile.
-            tile->frames.clear();
+            // Shared tiles need the original pixels; uploaded tiles do not.
+            if (!g.upload(tile, 0, g.detail))
+                tile->frames.clear();
         }
         dc->BeginDraw();
+        if (partial) {
+            dc->SetTransform(Matrix3x2F::Identity());
+            dc->PushAxisAlignedClip(RectF(0, float(controlsRect().top), W, H), D2D1_ANTIALIAS_MODE_ALIASED);
+        }
         dc->Clear(ColorF(full ? 0x000000 : colors.canvas));
         float w = W / dpi, b = bottom() / dpi;
         auto base = Matrix3x2F::Scale(dpi, dpi);
@@ -835,6 +867,8 @@ struct App {
             g.rect(tip, colors.panel, 18);
             g.label(index == 0 ? L"已到第一张" : L"已到最后一张", tip, colors.text, g.body.Get());
         }
+        if (partial)
+            dc->PopAxisAlignedClip();
         check(dc->EndDraw());
         if (g.swap)
             check(g.swap->Present(1, 0));
@@ -1003,7 +1037,7 @@ struct App {
                 if (files.empty() || (!pic && loading && !g.dc))
                     welcome(ps.hdc);
                 else
-                    paint();
+                    paint(&ps.rcPaint);
             } catch (HRESULT hr) {
                 schedule({});
                 g = Graphics{};
@@ -1071,15 +1105,17 @@ struct App {
                 SetCursor(LoadCursor(nullptr, IDC_HAND));
             if (i != hover) {
                 hover = i;
-                redraw();
+                redrawHover();
                 TRACKMOUSEEVENT e{sizeof(e), TME_LEAVE, win, 0};
                 TrackMouseEvent(&e);
             }
             return 0;
         }
         case WM_MOUSELEAVE:
+            if (hover == -1)
+                return 0;
             hover = -1;
-            redraw();
+            redrawHover();
             return 0;
         case WM_CONTEXTMENU:
             menu();

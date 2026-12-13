@@ -196,6 +196,12 @@ static void memory(const char *phase) {
     std::cout << phase << " private KiB " << m.PrivateUsage / 1024 << " working KiB "
               << m.WorkingSetSize / 1024 << std::endl;
 }
+static ULONGLONG cpuUs() {
+    FILETIME created{}, exited{}, kernel{}, user{};
+    GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
+    auto ticks = [](FILETIME t) { return (ULONGLONG(t.dwHighDateTime) << 32) + t.dwLowDateTime; };
+    return (ticks(kernel) + ticks(user)) / 10;
+}
 int wmain(int argc, wchar_t **argv) {
     if (argc != 2)
         return 1;
@@ -351,7 +357,8 @@ int wmain(int argc, wchar_t **argv) {
                         auto r = app.tile->area;
                         std::cout << "tile " << r.x << "," << r.y << " " << r.w << "x" << r.h << " step "
                                   << r.step << " bytes " << app.tile->size() << std::endl;
-                        return app.g.detail != nullptr && app.tile->frames.empty();
+                        return app.g.detail != nullptr &&
+                               (app.tile->frames.empty() || (app.g.compact && app.tile.use_count() > 1));
                     }
                     Sleep(5);
                 }
@@ -519,6 +526,17 @@ int wmain(int argc, wchar_t **argv) {
             return 40;
         app.paint();
         memory("first");
+        std::cout << "shared bitmap " << app.g.sharedStill << std::endl;
+        auto cpu = cpuUs();
+        for (int i = 0; i < 200; ++i) {
+            auto r = app.button(i % buttonCount);
+            SendMessage(hwnd, WM_MOUSEMOVE, 0,
+                        MAKELPARAM(int((r.left + 5) * app.dpi), int((r.top + 5) * app.dpi)));
+            auto dirty = app.controlsRect();
+            app.paint(&dirty);
+        }
+        std::cout << "hover CPU us " << cpuUs() - cpu << std::endl;
+        cpu = cpuUs();
         for (int pass = 0; pass < 4; ++pass) {
             for (size_t i = 1; i < app.files.size(); ++i) {
                 app.action(pass % 2 ? Prev : Next);
@@ -529,6 +547,7 @@ int wmain(int argc, wchar_t **argv) {
             }
             memory("pass");
         }
+        std::cout << "browse CPU us " << cpuUs() - cpu << std::endl;
         settle(3300);
         memory("idle");
         app.action(Next);
@@ -548,6 +567,17 @@ int wmain(int argc, wchar_t **argv) {
         if (app.loader.prefetchedBytes() != 0)
             return 45;
         std::cout << "Idle cache release PASS" << std::endl;
+        cpu = cpuUs();
+        auto initial = app.index;
+        for (int i = 0; i < 30; ++i) {
+            app.action(Next);
+            settle(20);
+        }
+        if (!wait([&] { return !app.loading; }) || !app.pic || app.index != (initial + 30) % app.files.size())
+            return 83;
+        app.paint();
+        settle(350);
+        std::cout << "rapid CPU us " << cpuUs() - cpu << std::endl;
         DestroyWindow(hwnd);
         return 0;
     }
