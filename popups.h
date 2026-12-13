@@ -2,6 +2,7 @@
 #include "popup_ids.h"
 #include "themes.h"
 #include "viewer.h"
+#include "welcome.h"
 #include <deque>
 #include <dwmapi.h>
 
@@ -28,7 +29,18 @@ struct PopupStyle {
         DeleteObject(surface);
         DeleteObject(inset);
     }
-    void box(HDC dc, RECT r, UINT color, int radius = 0) const {
+    void box(HDC dc, RECT r, UINT color, int radius = 0, UINT background = UINT_MAX,
+             UINT focus = UINT_MAX) const {
+        int w = r.right - r.left, h = r.bottom - r.top;
+        if (radius && w > 0 && h > 0) {
+            UiSurface shape;
+            if (shape.create(w, h)) {
+                shape.rounded(px(radius), color, background == UINT_MAX ? c.panel : background,
+                              focus == UINT_MAX ? 0 : px(2), focus);
+                BitBlt(dc, r.left, r.top, w, h, shape.dc, 0, 0, SRCCOPY);
+                return;
+            }
+        }
         auto pen = SelectObject(dc, GetStockObject(NULL_PEN));
         auto brush = SelectObject(dc, GetStockObject(DC_BRUSH));
         SetDCBrushColor(dc, nativeColor(color));
@@ -44,14 +56,6 @@ struct PopupStyle {
                   DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | align);
         SelectObject(dc, old);
     }
-};
-
-struct RecycleDialog : PopupStyle {
-    Path file;
-    bool failure;
-    HWND hot{};
-    RecycleDialog(HWND owner, Palette palette, const Path &path, bool error = false)
-        : PopupStyle(palette, GetDpiForWindow(owner)), file(path), failure(error) {}
     RECT rect(int l, int t, int r, int b) const { return {px(l), px(t), px(r), px(b)}; }
     void place(HWND dlg, int id, RECT r) {
         auto child = GetDlgItem(dlg, id);
@@ -60,7 +64,7 @@ struct RecycleDialog : PopupStyle {
         SendMessage(child, WM_SETFONT, reinterpret_cast<WPARAM>(id == IDC_PHOTO_PATH ? captionFont : body),
                     FALSE);
     }
-    void init(HWND dlg) {
+    void centerDialog(HWND dlg) {
         auto owner = GetWindow(dlg, GW_OWNER);
         auto area = rect(0, 0, 448, 252);
         AdjustWindowRectExForDpi(&area, DWORD(GetWindowLongPtr(dlg, GWL_STYLE)), FALSE,
@@ -80,6 +84,17 @@ struct RecycleDialog : PopupStyle {
         DwmSetWindowAttribute(dlg, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
         DwmSetWindowAttribute(dlg, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
         DwmSetWindowAttribute(dlg, DWMWA_BORDER_COLOR, &border, sizeof(border));
+    }
+};
+
+struct RecycleDialog : PopupStyle {
+    Path file;
+    bool failure;
+    HWND hot{};
+    RecycleDialog(HWND owner, Palette palette, const Path &path, bool error = false)
+        : PopupStyle(palette, GetDpiForWindow(owner)), file(path), failure(error) {}
+    void init(HWND dlg) {
+        centerDialog(dlg);
         SetWindowTextW(dlg, failure ? L"MyPic · 删除失败" : L"MyPic · 删除图片");
         SetDlgItemTextW(dlg, IDCANCEL, failure ? L"知道了" : L"取消");
         SetDlgItemTextW(dlg, IDOK, L"移到回收站");
@@ -110,15 +125,12 @@ struct RecycleDialog : PopupStyle {
         bool danger = d.CtlID == IDOK;
         bool over = hot == d.hwndItem;
         RECT r = d.rcItem;
-        box(d.hDC, r, c.panel);
-        if (d.itemState & ODS_FOCUS) {
-            box(d.hDC, r, danger ? 0xff95a0 : c.accent, 12);
-            InflateRect(&r, -px(2), -px(2));
-        }
         UINT fill = danger ? (over ? 0xb42139 : 0xc82f46) : (over ? c.hover : c.canvas);
         if (d.itemState & ODS_SELECTED)
             fill = danger ? 0x991e33 : c.hover;
-        box(d.hDC, r, fill, 10);
+        bool focused = (d.itemState & ODS_FOCUS) != 0;
+        UINT ring = danger ? 0xff95a0 : c.accent;
+        box(d.hDC, r, fill, 12, c.panel, focused ? ring : UINT_MAX);
         text(d.hDC, r,
              danger    ? L"移到回收站"
              : failure ? L"知道了"

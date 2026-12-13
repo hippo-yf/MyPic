@@ -1,4 +1,5 @@
 #include "actions_menu.h"
+#include "about.h"
 #include "associations.h"
 #include "graphics.h"
 #include "loader.h"
@@ -40,6 +41,7 @@ enum Action {
     OpenFolder,
     Recycle,
     SetDefaults,
+    About,
     InfoAll,
     InfoBasic,
     InfoOff,
@@ -87,6 +89,7 @@ struct App {
     Loader loader;
     List files;
     size_t index = 0;
+    static constexpr size_t removedFrame = SIZE_MAX;
     size_t displayedIndex = 0;
     Picture pic;
     UINT frame = 0;
@@ -139,7 +142,7 @@ struct App {
         InvalidateRect(win, nullptr, FALSE);
     }
     RECT controlsRect() const { return {0, std::max(0L, LONG(bottom() - 46 * dpi)), LONG(W), LONG(H)}; }
-    WelcomeSurface welcomeMark;
+    UiSurface welcomeMark;
     RECT welcomeButton(int i) const {
         auto px = [&](int n) { return int(std::round(n * dpi)); };
         int cx = int(W / 2), cy = int(H / 2);
@@ -264,7 +267,7 @@ struct App {
             UINT fill = hot ? colors.hover : colors.panel;
             auto label = i ? L"打开文件夹" : L"打开图片";
             auto ink = nativeColor(hot ? colors.text : colors.secondary);
-            WelcomeSurface button;
+            UiSurface button;
             if (button.create(w, h)) {
                 button.rounded(h / 2, fill, colors.canvas);
                 const int inset = px(22);
@@ -416,7 +419,8 @@ struct App {
     }
     void request(int direction = 0, bool wheel = false, bool multi = false) {
         bool burst = direction && (loading || multi);
-        bool holding = direction && (pic || !message.empty());
+        bool holding = !files.empty() && (direction || displayedIndex == removedFrame) &&
+                       (pic || !message.empty());
         KillTimer(win, 5);
         wheelDirection = 0;
         KillTimer(win, 4);
@@ -489,6 +493,7 @@ struct App {
     }
     void open(Path path) {
         wheelRemainder = 0;
+        displayedIndex = 0;
         std::error_code ec;
         auto absolute = fs::absolute(path, ec);
         if (!ec)
@@ -628,8 +633,10 @@ struct App {
             m.add(choices, ThemeFirst + i, themes[i].name, L"", L"", i == themeIndex, themes[i].accent);
         m.add(root, SetDefaults, L"重置默认打开方式…", L"\uE713");
         m.add(root, Full, full ? L"退出全屏" : L"全屏", full ? L"\uE73F" : L"\uE740", L"F11");
+        m.add(root, About, L"关于和更新", L"\uE946", currentVersion);
     }
     bool trackingMenu = false;
+    std::future<wstring> updateCheck;
     void menu() {
         if (trackingMenu)
             return;
@@ -689,6 +696,9 @@ struct App {
         ++generation;
         loader.trim();
         files.erase(files.begin() + index);
+        // Keep the old frame until its replacement is ready. It no longer
+        // belongs to any list entry, even if the next file has the same index.
+        displayedIndex = removedFrame;
         if (index && index == files.size())
             --index;
         wheelRemainder = 0;
@@ -699,6 +709,8 @@ struct App {
         }
     }
     void action(Action a) {
+        if (a == About)
+            return AboutDialog(win, colors, updateCheck).show(win);
         if (a == SetDefaults)
             return configureDefaults(win);
         if (a == Recycle)
@@ -736,12 +748,12 @@ struct App {
             return menu();
         if (files.empty())
             return;
+        if (a == Prev || a == Next)
+            return navigate(a == Prev ? -1 : 1);
+        if (loading && pic && displayedIndex == removedFrame)
+            return;
         auto path = files[loading && pic ? displayedIndex : index];
         switch (a) {
-        case Prev:
-            return navigate(-1);
-        case Next:
-            return navigate(1);
         case Refresh:
             open(path);
             return;

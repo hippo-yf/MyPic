@@ -1,10 +1,13 @@
 cmake_minimum_required(VERSION 3.22)
-project(MyPic VERSION 1.0.0 LANGUAGES CXX RC)
+project(MyPic VERSION 1.0.1 LANGUAGES CXX RC)
 add_executable(ViewerApp WIN32 main.cpp imaging.cpp browser.cpp viewer.rc)
 set_target_properties(ViewerApp PROPERTIES OUTPUT_NAME MyPic MSVC_RUNTIME_LIBRARY MultiThreaded)
 set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT ViewerApp)
 target_compile_features(ViewerApp PRIVATE cxx_std_20)
 target_compile_definitions(ViewerApp PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_definitions(ViewerApp PRIVATE MYPIC_VERSION="${PROJECT_VERSION}"
+    MYPIC_VERSION_NUM=${PROJECT_VERSION_MAJOR},${PROJECT_VERSION_MINOR},${PROJECT_VERSION_PATCH},0)
+target_link_libraries(ViewerApp PRIVATE winhttp)
 target_compile_options(ViewerApp PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4;/permissive-;/EHsc>")
 target_link_libraries(ViewerApp PRIVATE windowscodecs d2d1 dwrite d3d11 dxgi dwmapi shlwapi shell32 ole32 oleaut32 uuid comdlg32 gdi32 msimg32)
 

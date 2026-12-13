@@ -2,9 +2,9 @@
   <img src="artwork/viewer.png" width="88" alt="MyPic 图标">
 </p>
 <h1 align="center">MyPic</h1>
-<p align="center">Windows 11 x64 原生看图工具 · 约 620 KB · 解压即用</p>
+<p align="center">Windows 11 x64 原生看图工具 · 免安装 · 解压即用</p>
 <p align="center">
-  <strong><a href="https://github.com/hippo-yf/MyPic/releases/download/1.0.0/MyPic-1.0.0-Windows-x64-Portable.zip">↓ 下载 1.0.0 便携版</a></strong>
+  <strong><a href="https://github.com/hippo-yf/MyPic/releases/download/1.0.1/MyPic-1.0.1-Windows-x64-Portable.zip">↓ 下载 1.0.1 便携版</a></strong>
   &nbsp; · &nbsp; <a href="#常用操作">常用操作</a>
   &nbsp; · &nbsp; <a href="#从源码构建">从源码构建</a>
 </p>
@@ -35,6 +35,8 @@ MyPic 用 **C++20 和 Win32** 构建原生界面，在后台解码图片，由 *
 | 切换全屏 | 双击图片或 `F11` | 定位文件 | `Ctrl` + `E` |
 
 支持 JPEG、PNG、BMP、TIFF、ICO，以及 GIF 和 WebP 动图。HEIC、AVIF 需要系统解码器。
+
+在「更多操作」中打开「关于和更新」，即可查看当前版本并检查 GitHub 最新正式版。
 
 ## 从源码构建
 

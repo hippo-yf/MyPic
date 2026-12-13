@@ -67,9 +67,28 @@ struct ActionsMenu : PopupStyle {
         RECT symbol{r.left + px(9), r.top, r.left + px(41), r.bottom};
         if (row.swatch) {
             int x = (symbol.left + symbol.right) / 2, y = (r.top + r.bottom) / 2;
-            box(dc, {x - px(7), y - px(7), x + px(7), y + px(7)}, row.swatch, 7);
+            box(dc, {x - px(7), y - px(7), x + px(7), y + px(7)}, row.swatch, 7,
+                hot ? c.hover : c.panel);
         } else {
             text(dc, symbol, row.glyph, icon, hot || row.selected ? c.accent : c.secondary, DT_CENTER);
+        }
+        if (row.submenu) {
+            int half = px(6);
+            UiSurface arrow;
+            if (arrow.create(half, 2 * half)) {
+                UINT bg = hot ? c.hover : c.panel;
+                // The 45-degree edges cover half of each diagonal pixel.
+                UINT edge = (c.text & bg) + (((c.text ^ bg) & 0xfefefe) >> 1);
+                for (int y = 0; y < 2 * half; ++y) {
+                    int end = std::min(y, 2 * half - 1 - y);
+                    auto line = arrow.pixels + y * half;
+                    std::fill(line, line + end, c.text);
+                    line[end] = edge;
+                    std::fill(line + end + 1, line + half, bg);
+                }
+                BitBlt(dc, r.right - px(17), (r.top + r.bottom) / 2 - half,
+                       half, 2 * half, arrow.dc, 0, 0, SRCCOPY);
+            }
         }
         int right = r.right - px(row.submenu ? 32 : 16);
         SIZE hint{};
@@ -87,5 +106,9 @@ struct ActionsMenu : PopupStyle {
     static void render(const DRAWITEMSTRUCT &d) {
         auto &row = *reinterpret_cast<Row *>(d.itemData);
         row.owner->draw(d.hDC, d.rcItem, row, (d.itemState & ODS_SELECTED) != 0);
+        // Windows paints its own small arrow after WM_DRAWITEM on this DC.
+        if (row.submenu)
+            ExcludeClipRect(d.hDC, d.rcItem.right - row.owner->px(30), d.rcItem.top,
+                            d.rcItem.right, d.rcItem.bottom);
     }
 };

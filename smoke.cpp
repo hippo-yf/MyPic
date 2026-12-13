@@ -124,7 +124,82 @@ static bool edgeTest(App &app, RECT r) {
     DeleteDC(dc);
     return ok;
 }
+static bool popupEdges(HWND owner) {
+    for (UINT dpi : {96, 120, 144, 168, 192}) {
+        auto fail = [dpi](int line) {
+            std::cerr << "Popup edge failure at " << dpi << " DPI, line " << line << std::endl;
+            return false;
+        };
+        ActionsMenu m(themes[0], dpi);
+        UiSurface target;
+        int w = m.px(264), h = m.px(36);
+        if (!target.create(w, m.px(40)))
+            return fail(__LINE__);
+        auto pixel = [&](int x, int y) { return target.pixels[y * w + x] & 0xffffffu; };
+        for (bool hot : {false, true}) {
+            ActionsMenu::Row row{&m, L"Theme", L"", L"", m.c.accent, false, false};
+            m.draw(target.dc, {0, 0, w, h}, row, hot);
+            GdiFlush();
+            int cx = (m.px(9) + m.px(41)) / 2, radius = m.px(7);
+            UINT bg = hot ? m.c.hover : m.c.panel;
+            int blended = 0;
+            for (int y = -radius; y < radius; ++y)
+                for (int x = -radius; x < radius; ++x) {
+                    UINT p = pixel(cx + x, h / 2 + y);
+                    if (p != pixel(cx - y - 1, h / 2 + x))
+                        return fail(__LINE__);
+                    blended += p != bg && p != row.swatch;
+                }
+            if (!blended || pixel(cx, h / 2) != row.swatch || pixel(cx - radius, h / 2 - radius) != bg)
+                return fail(__LINE__);
+            row.submenu = true;
+            row.swatch = 0;
+            m.draw(target.dc, {0, 0, w, h}, row, hot);
+            GdiFlush();
+            int height = 0;
+            for (int y = m.px(1); y < h - m.px(1); ++y)
+                height += pixel(w - m.px(17), y) != bg;
+            if (height != 2 * m.px(6))
+                return fail(__LINE__);
+        }
+        RecycleDialog dialog(owner, m.c, L"test.png");
+        dialog.dpi = dpi;
+        for (int id : {IDCANCEL, IDOK}) {
+            for (bool focused : {false, true}) {
+                DRAWITEMSTRUCT d{};
+                d.hDC = target.dc;
+                d.hwndItem = owner;
+                d.CtlID = id;
+                d.itemState = focused ? ODS_FOCUS : 0;
+                d.rcItem = {0, 0, m.px(id == IDCANCEL ? 98 : 126), m.px(38)};
+                dialog.drawButton(d);
+                GdiFlush();
+                int pad = m.px(2);
+                for (int x : {pad, int(d.rcItem.right) - 1 - pad})
+                    for (int y : {pad, int(d.rcItem.bottom) - 1 - pad})
+                        if (pixel(x, y) != m.c.panel)
+                            return fail(__LINE__);
+                if (focused && pixel(m.px(14), pad - 1) != (id == IDCANCEL ? m.c.accent : 0xff95a0))
+                    return fail(__LINE__);
+                UINT face = pixel(m.px(14), 0);
+                bool blended = false;
+                for (int x = 0; x < m.px(14); ++x) {
+                    UINT p = pixel(x, 0);
+                    if (p != pixel(d.rcItem.right - 1 - x, 0))
+                        return fail(__LINE__);
+                    blended |= p != m.c.panel && p != face;
+                }
+                if (!blended)
+                    return fail(__LINE__);
+            }
+        }
+    }
+    std::cout << "Submenu arrows, circular swatches and button edges at 100-200% PASS\n";
+    return true;
+}
 static bool popupTest(App &app, const Path &path) {
+    if (!popupEdges(app.win))
+        return false;
     const auto originalTheme = app.themeIndex;
     auto owner = app.win;
     BITMAPINFO bi{};
@@ -258,14 +333,40 @@ int wmain(int argc, wchar_t **argv) {
     RECT client{};
     GetClientRect(hwnd, &client);
     SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(client.right, client.bottom));
+    if (wstring(argv[1]) == L"--check-update") {
+        auto tag = latestRelease();
+        std::wcout << L"Current: " << currentVersion << L", GitHub: " << tag << std::endl;
+        DestroyWindow(hwnd);
+        return parseRelease(tag) ? 0 : 90;
+    }
     if (wstring(argv[1]) == L"--empty") {
+        if (!parseRelease(currentVersion) || parseRelease(L"1.2") || parseRelease(L"1.2.3-beta") ||
+            parseRelease(L"v1.10.0") <= parseRelease(L"1.9.9"))
+            return 91;
+        for (auto tag : {currentVersion, L"v999.0.0", L""}) {
+            std::promise<wstring> reply;
+            auto job = reply.get_future();
+            AboutDialog about(hwnd, app.colors, job);
+            auto dlg = CreateDialogParam(GetModuleHandle(nullptr), MAKEINTRESOURCE(IDD_ABOUT), hwnd,
+                                         AboutDialog::proc, reinterpret_cast<LPARAM>(&about));
+            if (!dlg || IsWindowEnabled(GetDlgItem(dlg, IDOK)))
+                return 92;
+            reply.set_value(tag);
+            SendMessage(dlg, WM_TIMER, 1, 0);
+            if (!IsWindowEnabled(GetDlgItem(dlg, IDOK)) || about.newer != (*tag == L'v') ||
+                about.status != (!*tag ? L"无法检查更新" : about.newer ? L"发现新版本" : L"已是最新版本"))
+                return 93;
+            DestroyWindow(dlg);
+        }
+        std::cout << "About dialog and release states PASS" << std::endl;
         if (!associationsTest())
             return 80;
         if (!edgeTest(app, client))
             return 81;
         ActionsMenu menu(app.colors, 96);
         app.populateMenu(menu);
-        if (GetMenuState(menu.root, SetDefaults, MF_BYCOMMAND) == UINT(-1))
+        if (GetMenuState(menu.root, SetDefaults, MF_BYCOMMAND) == UINT(-1) ||
+            GetMenuState(menu.root, About, MF_BYCOMMAND) == UINT(-1))
             return 82;
         for (UINT dpi : {96, 120, 144, 192}) {
             if (dpi != 96)
@@ -527,16 +628,33 @@ int wmain(int argc, wchar_t **argv) {
             return path == expected;
         };
         expected = dir / L"1.gif";
+        app.paint();
+        auto previous = app.pic;
+        auto bitmap = app.g.bitmap;
         click();
-        if (!wait([&] { return app.pic && app.files.size() == 2; }) || fs::exists(expected) ||
+        app.paint();
+        if (!app.loading || !bitmap || app.pic != previous || app.g.bitmap.Get() != bitmap.Get())
+            return 87;
+        // Navigate back to the same slot before the decode message is processed.
+        app.action(Next);
+        app.action(Prev);
+        if (!wait([&] { return !app.loading && app.pic && app.pic != previous && app.files.size() == 2; }) ||
+            fs::exists(expected) ||
             app.files[app.index] != dir / L"2.gif")
             return 68;
         app.action(Next);
         if (!wait([&] { return !app.loading && bool(app.pic); }))
             return 69;
         expected = dir / L"3.gif";
+        app.paint();
+        previous = app.pic;
+        bitmap = app.g.bitmap;
         SendMessage(hwnd, WM_KEYDOWN, VK_DELETE, 0);
-        if (!wait([&] { return app.pic && app.files.size() == 1; }) || fs::exists(expected) || app.index != 0)
+        app.paint();
+        if (!app.loading || !bitmap || app.pic != previous || app.g.bitmap.Get() != bitmap.Get())
+            return 88;
+        if (!wait([&] { return !app.loading && app.pic && app.pic != previous && app.files.size() == 1; }) ||
+            fs::exists(expected) || app.index != 0)
             return 70;
         expected = dir / L"2.gif";
         click();
@@ -545,7 +663,7 @@ int wmain(int argc, wchar_t **argv) {
         SendMessage(hwnd, WM_KEYDOWN, VK_DELETE, 0);
         if (prompts != 5)
             return 72;
-        std::cout << "Delete button/key, cancel, recycle and navigation PASS" << std::endl;
+        std::cout << "Delete button/key, cancel, recycle, retained frames and navigation PASS" << std::endl;
         DestroyWindow(hwnd);
         return 0;
     }

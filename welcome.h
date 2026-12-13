@@ -3,16 +3,16 @@
 #include <cmath>
 #include <wincodec.h>
 
-// Keep only the DPI-sized mark. Button buffers live for one paint.
-struct WelcomeSurface {
+// Top-down RGB surface for the welcome screen and owner-drawn popup controls.
+struct UiSurface {
     HDC dc = nullptr;
     HBITMAP bitmap = nullptr;
     HGDIOBJ previous = nullptr;
     UINT *pixels = nullptr;
     int width = 0, height = 0;
-    WelcomeSurface() = default;
-    WelcomeSurface(const WelcomeSurface &) = delete;
-    ~WelcomeSurface() { clear(); }
+    UiSurface() = default;
+    UiSurface(const UiSurface &) = delete;
+    ~UiSurface() { clear(); }
     void clear() {
         if (previous)
             SelectObject(dc, previous);
@@ -84,18 +84,27 @@ struct WelcomeSurface {
             return false;
         }
     }
-    void rounded(int radius, UINT fill, UINT canvas) {
-        std::fill_n(pixels, width * height, fill);
+    void rounded(int radius, UINT fill, UINT canvas, int stroke = 0, UINT border = 0) {
         radius = std::min({radius, width / 2, height / 2});
-        // Average eight horizontal spans per corner pixel. All four corners
-        // share the same coverage, including at fractional DPI scales.
+        stroke = std::min(stroke, radius);
+        std::fill_n(pixels, width * height, stroke ? border : fill);
+        if (stroke) {
+            for (int y = stroke; y < height - stroke; ++y)
+                std::fill_n(pixels + y * width + stroke, width - 2 * stroke, fill);
+            corners(radius - stroke, fill, border, stroke);
+        }
+        // Apply the outer silhouette last, including the inner bitmap's square corners.
+        corners(radius, stroke ? border : fill, canvas, 0);
+    }
+    void corners(int radius, UINT fill, UINT canvas, int offset) {
+        // Sample one octant and mirror it so the two axes match exactly.
         for (int y = 0; y < radius; ++y) {
             float inset[8];
             for (int i = 0; i < 8; ++i) {
                 float dy = radius - y - (i + .5f) / 8;
                 inset[i] = radius - std::sqrt(radius * radius - dy * dy);
             }
-            for (int x = 0; x < radius; ++x) {
+            for (int x = 0; x <= y; ++x) {
                 float coverage = 0;
                 for (float edge : inset)
                     coverage += std::clamp(x + 1 - edge, 0.f, 1.f);
@@ -106,8 +115,11 @@ struct WelcomeSurface {
                     int a = (canvas >> shift) & 255, b = (fill >> shift) & 255;
                     color |= UINT(std::round(a + (b - a) * coverage / 8)) << shift;
                 }
-                for (int row : {y, height - 1 - y})
-                    pixels[row * width + x] = pixels[row * width + width - 1 - x] = color;
+                int u = x + offset, v = y + offset;
+                for (int row : {v, height - 1 - v})
+                    pixels[row * width + u] = pixels[row * width + width - 1 - u] = color;
+                for (int row : {u, height - 1 - u})
+                    pixels[row * width + v] = pixels[row * width + width - 1 - v] = color;
             }
         }
     }
