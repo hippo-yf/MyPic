@@ -1,33 +1,50 @@
-# MyPic
+<p align="center">
+  <img src="artwork/viewer.png" width="88" alt="MyPic 图标">
+</p>
+<h1 align="center">MyPic</h1>
+<p align="center">Windows 11 x64 原生看图工具 · 约 620 KB · 解压即用</p>
+<p align="center">
+  <strong><a href="https://github.com/hippo-yf/MyPic/releases/download/1.0.0/MyPic-1.0.0-Windows-x64-Portable.zip">↓ 下载 1.0.0 便携版</a></strong>
+  &nbsp; · &nbsp; <a href="#常用操作">常用操作</a>
+  &nbsp; · &nbsp; <a href="#从源码构建">从源码构建</a>
+</p>
 
-Windows 11 x64 便携看图工具。把图片或文件夹拖进窗口，就能用滚轮翻图。
+## 技术路线与优势
 
-**[下载 MyPic 1.0.0 便携版](https://github.com/hippo-yf/MyPic/releases/download/1.0.0/MyPic-1.0.0-Windows-x64-Portable.zip)** · 解压后运行 `MyPic.exe`，无需安装。
+MyPic 用 **C++20 和 Win32** 构建原生界面，在后台解码图片，由 **Direct2D** 绘制。JPEG 和 WebP 分别使用 libjpeg-turbo 和 libwebp，其他常见格式交给 Windows 图像组件（WIC）。
 
-![MyPic 深色首页，显示随机诗句和打开图片、打开文件夹两个入口](artwork/screenshot.png)
+| 使用场景 | 实现方式与优势 |
+| --- | --- |
+| 连续翻图 | 合并快速滚动产生的加载请求，沿浏览方向最多预读一张静态图，减少重复解码。 |
+| 放大看细节 | 大图先显示缩略预览，缩放或拖动停下后再加载视野附近的细节，缩短首屏等待时间。 |
+| 窗口与全屏 | 小窗口使用软件渲染，大窗口优先使用 GPU 加速。全屏时隐藏元信息，以纯黑背景衬托照片。 |
 
-支持 JPEG、PNG、BMP、TIFF、ICO，以及 GIF 和 WebP 动图。HEIC、AVIF 需要系统解码器。
-
-右键可切换 12 种主题、查看拍摄参数或调整缩放步长。旋转和翻转只改变当前视图，原图保持不变。
+<p align="center">
+  <img src="artwork/screenshot.png" width="800" alt="MyPic 深色首页，显示随机诗句和打开图片、打开文件夹两个入口">
+</p>
 
 ## 常用操作
 
-| 操作 | 快捷键 |
-| --- | --- |
-| 上一张 / 下一张 | 滚轮或 `←` / `→` |
-| 缩放 / 平移 | `Ctrl` + 滚轮 / 左键拖动 |
-| 适应窗口 / 原始大小 | `0` / `1` |
-| 向左 / 向右旋转 | `L` / `R` |
-| 暂停 / 继续动画 | 空格 |
-| 切换全屏 | 双击图片或 `F11` |
+解压后运行 `MyPic.exe`，将图片或文件夹拖入窗口。右键可切换 12 种主题、查看拍摄参数或调整缩放步长。
+
+| 操作 | 快捷键 | 操作 | 快捷键 |
+| --- | --- | --- | --- |
+| 上一张 / 下一张 | `←` / `→` 或滚轮 | 缩放 | `Ctrl` + 滚轮 |
+| 适应窗口 / 原始大小 | `0` / `1` | 平移 | 左键拖动 |
+| 向左 / 向右旋转 | `L` / `R` | 暂停 / 继续动画 | 空格 |
+| 切换全屏 | 双击图片或 `F11` | 定位文件 | `Ctrl` + `E` |
+
+支持 JPEG、PNG、BMP、TIFF、ICO，以及 GIF 和 WebP 动图。HEIC、AVIF 需要系统解码器。
 
 ## 从源码构建
 
-安装 Visual Studio 2022、Windows SDK 和 CMake 3.22 或更高版本，在开发者 PowerShell 中运行
+安装 Visual Studio 2022、Windows SDK 和 CMake 3.22 或更高版本后，在开发者 PowerShell 中运行
 
 ```powershell
 cmake -S . -B build -A x64
 cmake --build build --config Release --target MyPic
 ```
 
-生成的程序位于 `Bin/MyPic.exe`。项目使用 [libjpeg-turbo 和 libwebp](deps/licenses)。This software is based in part on the work of the Independent JPEG Group.
+生成的程序位于 `Bin/MyPic.exe`。
+
+[第三方许可](deps/licenses) · This software is based in part on the work of the Independent JPEG Group.
