@@ -816,6 +816,67 @@ int wmain(int argc, wchar_t **argv) {
         app.open(Path(argv[1]) / L"01.jpg");
         if (!wait([&] { return app.pic && app.files.size() >= 6; }))
             return 40;
+        app.preferences.clear();
+        auto preloadChecked = [&] {
+            ActionsMenu menu(app.colors, 96);
+            app.populateMenu(menu);
+            auto state = GetMenuState(menu.root, TogglePreload, MF_BYCOMMAND);
+            return state != UINT(-1) && (state & MF_CHECKED);
+        };
+        auto bounds = app.previewBounds();
+        auto fits = [&] {
+            return app.pic && app.pic->size() <= previewBudget &&
+                   (app.pic->orientation >= 5 ? app.pic->height <= UINT(bounds.cx) && app.pic->width <= UINT(bounds.cy)
+                                              : app.pic->width <= UINT(bounds.cx) && app.pic->height <= UINT(bounds.cy));
+        };
+        if (!app.preload || !preloadChecked() || !fits() ||
+            !wait([&] { return app.loader.prefetchedBytes() != 0; }))
+            return 114;
+        auto firstView = app.pic;
+        auto hits = app.loader.cacheHits.load();
+        settle(1100);
+        app.action(Next);
+        if (!wait([&] { return !app.loading; }) || !fits() || app.loader.cacheHits != hits + 1)
+            return 115;
+        app.action(Prev);
+        if (!wait([&] { return !app.loading; }) || app.pic != firstView || app.loader.cacheHits != hits + 2)
+            return 116;
+        firstView.reset();
+        app.action(TogglePreload);
+        if (app.preload || preloadChecked() || app.loader.prefetchedBytes())
+            return 117;
+        app.action(Next);
+        if (!wait([&] { return !app.loading; }) || !fits() || app.loader.prefetchedBytes() ||
+            app.loader.cacheHits != hits + 2)
+            return 118;
+        app.action(Prev);
+        if (!wait([&] { return !app.loading; }) || !fits())
+            return 119;
+        app.action(TogglePreload);
+        if (!preloadChecked() || !wait([&] { return app.loader.prefetchedBytes() != 0; }))
+            return 120;
+        std::cout << "Initial preload, forward/back reuse and toggle PASS " << app.pic->width << "x"
+                  << app.pic->height << " for " << bounds.cx << "x" << bounds.cy << std::endl;
+        SetWindowPos(hwnd, nullptr, 0, 0, 800, 600, SWP_NOZORDER | SWP_NOMOVE);
+        bounds = app.previewBounds();
+        app.paint();
+        if (!wait([&] { return app.pic->area == app.pic->fittedRegion(bounds); }) || !fits())
+            return 121;
+        settle(250);
+        if (!wait([&] { return app.loader.prefetchedBytes() != 0; }))
+            return 122;
+        hits = app.loader.cacheHits.load();
+        app.action(Next);
+        if (!wait([&] { return !app.loading; }) || !fits() || app.loader.cacheHits != hits + 1)
+            return 123;
+        app.action(Prev);
+        if (!wait([&] { return !app.loading; }) || !fits() || app.loader.cacheHits != hits + 2)
+            return 124;
+        SendMessage(hwnd, WM_SIZE, SIZE_MINIMIZED, 0);
+        if (app.loader.prefetchedBytes())
+            return 125;
+        SetWindowPos(hwnd, nullptr, 0, 0, 1500, 1000, SWP_NOZORDER | SWP_NOMOVE);
+        std::cout << "Resize, cached navigation and minimize PASS" << std::endl;
         app.paint();
         memory("first");
         std::cout << "shared bitmap " << app.g.sharedStill << std::endl;
@@ -852,13 +913,13 @@ int wmain(int argc, wchar_t **argv) {
         settle(500);
         memory("middle active");
         std::cout << "prefetch bytes " << app.loader.prefetchedBytes() << std::endl;
-        if (app.loader.prefetchedBytes() > (8ull << 20))
+        if (app.loader.prefetchedBytes() > 2 * previewBudget)
             return 44;
         settle(2500);
         memory("middle idle");
-        if (app.loader.prefetchedBytes() != 0)
+        if (app.loader.prefetchedBytes() > 2 * previewBudget)
             return 45;
-        std::cout << "Idle cache release PASS" << std::endl;
+        std::cout << "Bounded idle cache PASS" << std::endl;
         cpu = cpuUs();
         auto initial = app.index;
         auto oldImage = app.pic;
@@ -878,7 +939,7 @@ int wmain(int argc, wchar_t **argv) {
         app.paint();
         settle(350);
         std::cout << "31 wheel ticks, decode starts " << app.loader.decodeStarts - starts << std::endl;
-        if (app.loader.decodeStarts != starts + 1)
+        if (app.loader.decodeStarts > starts + 1)
             return 85;
         std::cout << "rapid CPU us " << cpuUs() - cpu << std::endl;
         DestroyWindow(hwnd);

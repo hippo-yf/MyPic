@@ -46,6 +46,7 @@ enum Action {
     OpenFolder,
     Recycle,
     SetDefaults,
+    TogglePreload,
     About,
     InfoAll,
     InfoBasic,
@@ -94,6 +95,7 @@ struct App {
     }
     Graphics g;
     Loader loader;
+    bool preload = true;
     List files;
     size_t index = 0;
     static constexpr size_t removedFrame = SIZE_MAX;
@@ -185,7 +187,14 @@ struct App {
                Matrix3x2F::Scale(z * mx, z * my) * Matrix3x2F::Translation(W / 2 + dx, bottom() / 2 + dy);
     }
     Region visible() const {
-        if (!pic || pic->area.step <= 1 || z <= 1.f / pic->area.step || bottom() <= 0)
+        if (!pic || !pic->area.w || bottom() <= 0)
+            return {};
+        if (fit) {
+            auto fitted = pic->fittedRegion(previewBounds(), turns % 2 != 0);
+            return fitted == pic->area ? Region{} : fitted;
+        }
+        if (pic->previewScale() >= 1 ||
+            z <= pic->previewScale() + 1.f / std::max(pic->sourceWidth(), pic->sourceHeight()))
             return {};
         auto inverse = view();
         if (!inverse.Invert())
@@ -217,7 +226,7 @@ struct App {
         while (uint64_t(result.cols()) * result.rows() > 16000000 ||
                std::max(result.cols(), result.rows()) > 8192)
             result.step *= 2;
-        if (result.step >= pic->area.step)
+        if (1.f / result.step <= pic->previewScale())
             return {};
         if (tile) {
             auto r = tile->area;
@@ -480,6 +489,24 @@ struct App {
         }
         loadTarget(direction, burst, wheel);
     }
+    SIZE previewBounds() const {
+        if (borderMode == BorderFollow && !full && !IsZoomed(win)) {
+            MONITORINFO info{sizeof(info)};
+            if (GetMonitorInfo(MonitorFromWindow(win, MONITOR_DEFAULTTONEAREST), &info)) {
+                auto work = info.rcWork;
+                return {std::min(followLength, work.right - work.left),
+                        std::min(followLength, work.bottom - work.top)};
+            }
+        }
+        RECT client{};
+        GetClientRect(win, &client);
+        return {client.right, std::max(1L, client.bottom - LONG(H - bottom()))};
+    }
+    void preloadNext() {
+        KillTimer(win, 6);
+        if (preload && !loading && pic && files.size() > 1 && !IsIconic(win) && W && H)
+            loader.prefetch(files[wrapped(1)], previewBounds());
+    }
     void loadTarget(int direction, bool burst, bool wheel) {
         if (direction && pic && index == displayedIndex) {
             loader.clear();
@@ -487,23 +514,17 @@ struct App {
             if (!tile)
                 schedule({});
             timer();
+            preloadNext();
             redraw();
             return;
         }
         loadingSince = GetTickCount64();
         SetTimer(win, 3, 500, nullptr);
         welcomeMark.clear();
-        List jobs{files[index]};
-        // At either end the user may stop, reverse or wrap. Don't decode
-        // across the boundary until they actually choose to keep going.
-        if (direction && !burst && !showBoundary && files.size() > 1)
-            jobs.push_back(files[wrapped(direction)]);
-        RECT client{};
-        GetClientRect(win, &client);
-        loader.request(win, std::move(jobs), {}, SIZE{client.right, client.bottom - LONG(H - bottom())},
-                       burst && !wheel);
+        loader.request(win, files[index], {}, previewBounds(), burst && !wheel);
     }
     void open(Path path) {
+        loader.trim();
         wheelRemainder = 0;
         displayedIndex = 0;
         std::error_code ec;
@@ -730,6 +751,7 @@ struct App {
         auto choices = m.branch(L"颜色主题", L"\uE790", themeName.substr(0, themeName.find(L' ')).c_str());
         for (UINT i = 0; i < std::size(themes); ++i)
             m.add(choices, ThemeFirst + i, themes[i].name, L"", L"", i == themeIndex, themes[i].accent);
+        m.add(root, TogglePreload, L"预加载下一张", L"\uE896", L"", preload);
         m.add(root, SetDefaults, L"重置默认打开方式…", L"\uE713");
         m.add(root, Full, full ? L"退出全屏" : L"全屏", full ? L"\uE73F" : L"\uE740", L"F11");
         if (!full && (pic || borderless())) {
@@ -816,6 +838,16 @@ struct App {
         }
     }
     void action(Action a) {
+        if (a == TogglePreload) {
+            preload = !preload;
+            if (!preferences.empty())
+                WritePrivateProfileStringW(L"View", L"Preload", preload ? L"1" : L"0", preferences.c_str());
+            if (preload)
+                preloadNext();
+            else
+                loader.trim();
+            return;
+        }
         if (a == About)
             return AboutDialog(win, colors, updateCheck).show(win);
         if (a == SetDefaults)
@@ -841,6 +873,7 @@ struct App {
             if (!preferences.empty())
                 WritePrivateProfileStringW(L"View", L"Metadata", std::to_wstring(a - InfoAll).c_str(),
                                            preferences.c_str());
+            preloadNext();
             adapt();
             redraw();
             return;
@@ -1088,10 +1121,9 @@ struct App {
         if (pic && g.bitmap) {
             dc->SetTransform(view());
             bool sharp = tile && tile->area == wanted && g.detail;
-            auto area =
-                sharp ? tile->area : Region{0, 0, pic->sourceWidth(), pic->sourceHeight(), pic->area.step};
+            auto area = sharp ? tile->area : Region{0, 0, pic->sourceWidth(), pic->sourceHeight()};
             auto dest = RectF(float(area.x), float(area.y), float(area.x + area.w), float(area.y + area.h));
-            float scale = z * area.step;
+            float scale = sharp ? z * area.step : z / pic->previewScale();
             auto image = sharp ? g.detail.Get() : g.bitmap.Get();
             if (g.accelerated && scale < 1)
                 g.accelerated->DrawBitmap(image, &dest, 1.f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
@@ -1146,6 +1178,7 @@ struct App {
             wchar_t exe[32768]{};
             if (GetModuleFileName(nullptr, exe, 32768)) {
                 preferences = Path(exe).replace_extension(L".ini");
+                preload = GetPrivateProfileIntW(L"View", L"Preload", 1, preferences.c_str()) != 0;
                 auto step = GetPrivateProfileIntW(L"View", L"WheelZoomPercent", 25, preferences.c_str());
                 if (std::find(std::begin(wheelSteps), std::end(wheelSteps), step) != std::end(wheelSteps))
                     wheelStep = step;
@@ -1191,6 +1224,7 @@ struct App {
                     files = std::move(found);
                     if (pic)
                         displayedIndex = index;
+                    preloadNext();
                     title();
                     redraw();
                 }
@@ -1199,7 +1233,7 @@ struct App {
         }
         case loaded: {
             HRESULT hr;
-            if (loader.take(UINT(wp), pic, hr)) {
+            if (loader.take(UINT(wp), pic, hr, preload && displayedIndex != removedFrame && !IsIconic(win))) {
                 loading = false;
                 resetView();
                 displayedIndex = index;
@@ -1217,6 +1251,7 @@ struct App {
                 followPicture();
                 adapt();
                 timer();
+                preloadNext();
                 redraw();
             }
             return 0;
@@ -1225,13 +1260,25 @@ struct App {
             HRESULT hr;
             Picture result;
             if (detailLoader.take(UINT(wp), result, hr) && result && result->area == wanted) {
-                tile = std::move(result);
-                g.detail.Reset();
+                if (fit && pic && result->area == pic->fittedRegion(previewBounds(), turns % 2 != 0)) {
+                    // Replace the old preview after resizing, without keeping a second full view.
+                    result->metadata = pic->metadata;
+                    pic = std::move(result);
+                    g.bitmap.Reset();
+                    schedule({});
+                } else {
+                    tile = std::move(result);
+                    g.detail.Reset();
+                }
                 redraw();
             }
             return 0;
         }
         case WM_TIMER:
+            if (wp == 6) {
+                preloadNext();
+                return 0;
+            }
             if (wp == 5) {
                 KillTimer(win, 5);
                 if (!wheelDirection)
@@ -1263,7 +1310,7 @@ struct App {
             if (wp == 2) {
                 KillTimer(win, 2);
                 if (!loading && pic && wanted.w)
-                    detailLoader.request(win, {files[index]}, wanted);
+                    detailLoader.request(win, files[index], wanted);
                 return 0;
             }
             if (!loading && pic && !paused && pic->frames.size() > 1) {
@@ -1325,6 +1372,7 @@ struct App {
         case WM_SIZE:
             W = LOWORD(lp);
             H = HIWORD(lp);
+            KillTimer(win, 6);
             if (wp == SIZE_MINIMIZED) {
                 welcomeMark.clear();
                 schedule({});
@@ -1335,6 +1383,8 @@ struct App {
             }
             if (!g.dc)
                 timer();
+            if (preload && pic && !loading)
+                SetTimer(win, 6, 180, nullptr);
             adapt();
             redraw();
             return 0;

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(MyPic VERSION 1.0.2 LANGUAGES CXX RC)
+project(MyPic VERSION 1.0.3 LANGUAGES CXX RC)
 add_executable(ViewerApp WIN32 main.cpp imaging.cpp browser.cpp viewer.rc)
 set_target_properties(ViewerApp PROPERTIES OUTPUT_NAME MyPic MSVC_RUNTIME_LIBRARY MultiThreaded)
 set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT ViewerApp)

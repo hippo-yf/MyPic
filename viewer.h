@@ -36,10 +36,15 @@ struct Frame {
 };
 struct Region {
     UINT x = 0, y = 0, w = 0, h = 0, step = 1;
+    // Whole-image previews may have an arbitrary display size. Detail tiles
+    // use a power-of-two step to preserve source pixel alignment.
+    UINT previewW = 0, previewH = 0;
     bool operator==(const Region &) const = default;
-    UINT cols() const { return (w + step - 1) / step; }
-    UINT rows() const { return (h + step - 1) / step; }
+    UINT cols() const { return previewW ? previewW : (w + step - 1) / step; }
+    UINT rows() const { return previewH ? previewH : (h + step - 1) / step; }
 };
+inline constexpr size_t previewBudget = 32ull << 20;
+Region previewRegion(UINT width, UINT height, SIZE bounds);
 struct Image {
     // Pixels stay in file order. Only the display axes change for EXIF 5..8.
     UINT orientation = 1;
@@ -50,6 +55,14 @@ struct Image {
     UINT sourceHeight() const { return area.h ? area.h : height; }
     UINT displayWidth() const { return orientation >= 5 ? sourceHeight() : sourceWidth(); }
     UINT displayHeight() const { return orientation >= 5 ? sourceWidth() : sourceHeight(); }
+    float previewScale() const {
+        return sourceWidth() >= sourceHeight() ? float(width) / sourceWidth() : float(height) / sourceHeight();
+    }
+    Region fittedRegion(SIZE bounds, bool rotated = false) const {
+        if ((orientation >= 5) != rotated)
+            std::swap(bounds.cx, bounds.cy);
+        return previewRegion(sourceWidth(), sourceHeight(), bounds);
+    }
     std::vector<Frame> frames;
     size_t size() const { return size_t(width) * height * 4 * frames.size(); }
 };

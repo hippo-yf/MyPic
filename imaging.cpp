@@ -1,4 +1,5 @@
 #include "viewer.h"
+#include <cmath>
 #include <fstream>
 #include <turbojpeg.h>
 #include <webp/demux.h>
@@ -78,12 +79,29 @@ static Region selectArea(UINT w, UINT h, Region region, SIZE bounds) {
             throw E_ABORT;
         return region;
     }
+    return previewRegion(w, h, bounds);
+}
+Region previewRegion(UINT w, UINT h, SIZE bounds) {
     Region area{0, 0, w, h, 1};
-    // Keep at least one decoded sample per displayed pixel at fit zoom.
+    // Bounds are physical pixels, already adjusted for EXIF and viewer chrome.
     if (bounds.cx > 0 && bounds.cy > 0) {
-        double fit = std::min(double(bounds.cx) / w, double(bounds.cy) / h);
-        while (area.step < 8 && fit * area.step <= 0.5)
+        double fit = std::min({1., double(bounds.cx) / w, double(bounds.cy) / h,
+                               8192. / std::max(w, h), std::sqrt(double(previewBudget / 4) / w / h)});
+        UINT width = std::max(1L, std::lround(w * fit));
+        UINT height = std::max(1L, std::lround(h * fit));
+        if (uint64_t(width) * height > previewBudget / 4) {
+            if (width > height)
+                width = UINT(previewBudget / 4 / height);
+            else
+                height = UINT(previewBudget / 4 / width);
+        }
+        while (area.step < 8 && area.cols() / 2 >= width && area.rows() / 2 >= height)
             area.step *= 2;
+        if (area.cols() != width || area.rows() != height) {
+            area.previewW = width;
+            area.previewH = height;
+        }
+        return area;
     }
     while (std::max(area.cols(), area.rows()) > 2560 || uint64_t(area.cols()) * area.rows() > 3200000)
         area.step *= 2;
@@ -98,8 +116,6 @@ static Picture webp(const Path &path, std::stop_token cancel, Region region, SIZ
     if (!cfg.input.has_animation) {
         auto img = std::make_shared<Image>();
         auto r = selectArea(cfg.input.width, cfg.input.height, region, bounds);
-        if (prefetch && checkedSize(r.cols(), r.rows()) > (8ull << 20))
-            throw E_ABORT;
         img->area = r;
         img->width = r.cols();
         img->height = r.rows();
@@ -111,7 +127,7 @@ static Picture webp(const Path &path, std::stop_token cancel, Region region, SIZ
         opt.crop_top = r.y;
         opt.crop_width = r.w;
         opt.crop_height = r.h;
-        opt.use_scaling = r.step > 1;
+        opt.use_scaling = r.step > 1 || r.previewW;
         opt.scaled_width = img->width;
         opt.scaled_height = img->height;
         cfg.output.colorspace = MODE_bgrA;
@@ -242,7 +258,7 @@ static void wicPixels(IWICImagingFactory *factory, IWICBitmapSource *frame, Regi
         check(clip->Initialize(frame, &box));
         source = clip;
     }
-    if (area.step > 1) {
+    if (area.step > 1 || area.previewW) {
         ComPtr<IWICBitmapScaler> scaler;
         check(factory->CreateBitmapScaler(&scaler));
         check(scaler->Initialize(source.Get(), area.cols(), area.rows(), WICBitmapInterpolationModeFant));
@@ -307,10 +323,8 @@ static Picture decodeImage(const Path &path, std::stop_token cancel, Region regi
             img->area = area;
         }
         auto bytes = checkedSize(area.cols(), area.rows());
-        if (prefetch && bytes > (8ull << 20))
-            throw E_ABORT;
         Bytes pixels(bytes);
-        if (format != GUID_ContainerFormatJpeg || !jpegPixels(path, w, h, area, pixels, cancel)) {
+        if (area.previewW || format != GUID_ContainerFormatJpeg || !jpegPixels(path, w, h, area, pixels, cancel)) {
             if (cancel.stop_requested())
                 throw E_ABORT;
             wicPixels(factory.Get(), frame.Get(), area, pixels);

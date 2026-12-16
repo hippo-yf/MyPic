@@ -4,7 +4,7 @@
 <h1 align="center">MyPic</h1>
 <p align="center">Windows 11 x64 原生看图工具 · 免安装 · 解压即用</p>
 <p align="center">
-  <strong><a href="https://github.com/hippo-yf/MyPic/releases/download/1.0.1/MyPic-1.0.1-Windows-x64-Portable.zip">↓ 下载 1.0.1 便携版</a></strong>
+  <strong><a href="https://github.com/hippo-yf/MyPic/releases/download/1.0.3/MyPic-1.0.3-Windows-x64-Portable.zip">↓ 下载 1.0.3 便携版</a></strong>
   &nbsp; · &nbsp; <a href="#常用操作">常用操作</a>
   &nbsp; · &nbsp; <a href="#从源码构建">从源码构建</a>
 </p>
@@ -15,7 +15,7 @@ MyPic 用 **C++20 和 Win32** 构建原生界面，在后台解码图片，由 *
 
 | 使用场景 | 实现方式与优势 |
 | --- | --- |
-| 连续翻图 | 合并快速滚动产生的加载请求，沿浏览方向最多预读一张静态图，减少重复解码。 |
+| 连续翻图 | 按窗口实际显示像素预加载下一张静态图，保留上一张的预览，快速滚动时合并加载请求。 |
 | 放大看细节 | 大图先显示缩略预览，缩放或拖动停下后再加载视野附近的细节，缩短首屏等待时间。 |
 | 窗口与全屏 | 小窗口使用软件渲染，大窗口优先使用 GPU 加速。全屏时隐藏元信息，以纯黑背景衬托照片。 |
 
@@ -43,6 +43,8 @@ MyPic 用 **C++20 和 Win32** 构建原生界面，在后台解码图片，由 *
 适应窗口时可直接拖动图片移动窗口，缩放后可按住 `Shift` 拖动窗口。
 
 支持 JPEG、PNG、BMP、TIFF、ICO，以及 GIF 和 WebP 动图。HEIC、AVIF 需要系统解码器。
+
+「更多操作」中的「预加载下一张」默认开启，设置会自动保存。每张静态预览最多占用 32 MiB 像素内存。关闭预加载或最小化窗口会释放前后两张的缓存。动图在切换到该文件时加载。
 
 在「更多操作」中打开「关于和更新」，即可查看当前版本并检查 GitHub 最新正式版。
 
