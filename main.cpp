@@ -28,6 +28,11 @@ enum Action {
     Left,
     Right,
     Full,
+    ToggleBorderless,
+    BorderOff,
+    BorderFixed,
+    BorderFollow,
+    PinWindow,
     More,
     Mirror,
     Vertical,
@@ -62,6 +67,8 @@ constexpr Button buttons[] = {{Minus, L"", L"缩小  −"},
                               {Left, L"\uE7AD", L"向左旋转  L"},
                               {Right, L"\uE7AD", L"向右旋转  R"},
                               {Full, L"", L"全屏  F11"},
+                              {ToggleBorderless, L"", L"无边框模式  B"},
+                              {PinWindow, L"\uE718", L"窗口置顶"},
                               {More, L"", L"更多操作"},
                               {Recycle, L"\uE74D", L"移到回收站  Delete"}};
 constexpr int buttonCount = int(std::size(buttons));
@@ -94,6 +101,11 @@ struct App {
     Picture pic;
     UINT frame = 0;
     bool paused = false, full = false, drag = false, fit = true;
+    Action borderMode = BorderOff, lastBorderMode = BorderFixed;
+    LONG followLength = 0;
+    SIZE beforeFollow{};
+    bool borderless() const { return borderMode != BorderOff; }
+    bool imageOnly() const { return full || borderless(); }
     float W = 0, H = 0, dpi = 1, z = 1, dx = 0, dy = 0, mx = 1, my = 1;
     int turns = 0, hover = -1;
     POINT last{};
@@ -123,7 +135,7 @@ struct App {
         redraw();
     }
     Action infoMode = InfoAll;
-    bool hasInfo() const { return !full && !files.empty() && infoMode != InfoOff; }
+    bool hasInfo() const { return !imageOnly() && !files.empty() && infoMode != InfoOff; }
     std::mutex scanMutex;
     List found;
     UINT generation = 0;
@@ -158,7 +170,7 @@ struct App {
                 }
             return;
         }
-        if (!pic || !g.compact || full)
+        if (!pic || !g.compact || imageOnly())
             return redraw();
         auto rect = controlsRect();
         InvalidateRect(win, &rect, FALSE);
@@ -166,7 +178,7 @@ struct App {
     Loader detailLoader;
     Picture tile;
     Region wanted;
-    float bottom() const { return H - (full || files.empty() ? 0 : (hasInfo() ? 94 : 62) * dpi); }
+    float bottom() const { return H - (imageOnly() || files.empty() ? 0 : (hasInfo() ? 94 : 62) * dpi); }
     Matrix3x2F view() const {
         return Matrix3x2F::Translation(-float(pic->sourceWidth()) / 2, -float(pic->sourceHeight()) / 2) *
                exifTransform(pic->orientation) * Matrix3x2F::Rotation(90.f * turns) *
@@ -574,19 +586,106 @@ struct App {
         if (GetOpenFileName(&dlg))
             open(path);
     }
+    double imageRatio() const { return double(iw()) / ih(); }
+    void resizeCentered(double desiredWidth, double desiredHeight) {
+        RECT r{};
+        MONITORINFO info{sizeof(info)};
+        if (!GetWindowRect(win, &r) || !GetMonitorInfo(MonitorFromWindow(win, MONITOR_DEFAULTTONEAREST), &info))
+            return;
+        auto work = info.rcWork;
+        double scale = std::min({1., (work.right - work.left) / desiredWidth,
+                                 (work.bottom - work.top) / desiredHeight});
+        LONG width = std::max(1L, std::lround(desiredWidth * scale));
+        LONG height = std::max(1L, std::lround(desiredHeight * scale));
+        LONG x = std::clamp((r.left + r.right - width) / 2, work.left, work.right - width);
+        LONG y = std::clamp((r.top + r.bottom - height) / 2, work.top, work.bottom - height);
+        SetWindowPos(win, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    void followPicture() {
+        if (borderMode != BorderFollow || !pic || full || IsIconic(win) || IsZoomed(win))
+            return;
+        double ratio = imageRatio();
+        resizeCentered(followLength * std::min(1., ratio), followLength / std::max(1., ratio));
+    }
+    void constrainSizing(RECT &r, WPARAM edge) const {
+        double ratio = imageRatio();
+        LONG w = r.right - r.left, h = r.bottom - r.top;
+        bool vertical = edge == WMSZ_TOP || edge == WMSZ_BOTTOM;
+        bool horizontal = edge == WMSZ_LEFT || edge == WMSZ_RIGHT;
+        // Project the proposed corner onto the aspect-ratio diagonal. Using the
+        // previous frame to choose an axis makes successive sizing events oscillate.
+        double height = vertical ? double(h) : horizontal ? w / ratio : (w * ratio + h) / (ratio * ratio + 1);
+        double maxHeight = std::min(double(GetSystemMetrics(SM_CYMAXTRACK)),
+                                    GetSystemMetrics(SM_CXMAXTRACK) / ratio);
+        double minHeight = std::max(48. * dpi, 48. * dpi / ratio);
+        height = std::clamp(height, std::min(minHeight, maxHeight), maxHeight);
+        w = std::max(1L, std::lround(height * ratio));
+        h = std::max(1L, std::lround(height));
+        if (edge == WMSZ_LEFT || edge == WMSZ_TOPLEFT || edge == WMSZ_BOTTOMLEFT)
+            r.left = r.right - w;
+        else
+            r.right = r.left + w;
+        if (edge == WMSZ_TOP || edge == WMSZ_TOPLEFT || edge == WMSZ_TOPRIGHT)
+            r.top = r.bottom - h;
+        else
+            r.bottom = r.top + h;
+    }
+    void setBorderMode(Action mode) {
+        if (full || mode == borderMode || (mode != BorderOff && !pic))
+            return;
+        if (mode == BorderFollow && IsZoomed(win))
+            ShowWindow(win, SW_RESTORE);
+        RECT r{};
+        GetWindowRect(win, &r);
+        LONG width = r.right - r.left, height = r.bottom - r.top;
+        bool restoreSize = borderMode == BorderFollow && mode == BorderOff;
+        borderMode = mode;
+        if (borderless()) {
+            lastBorderMode = mode;
+            if (mode == BorderFollow) {
+                beforeFollow = {width, height};
+                followLength = std::max(width, height);
+                fit = true;
+            }
+        }
+        hover = -1;
+        auto style = GetWindowLongPtr(win, GWL_STYLE);
+        SetWindowLongPtr(win, GWL_STYLE, borderless() ? style & ~WS_CAPTION : style | WS_CAPTION);
+        COLORREF border = borderless() ? DWMWA_COLOR_NONE : DWMWA_COLOR_DEFAULT;
+        DwmSetWindowAttribute(win, DWMWA_BORDER_COLOR, &border, sizeof(border));
+        auto corner = borderless() ? DWMWCP_DONOTROUND : DWMWCP_DEFAULT;
+        DwmSetWindowAttribute(win, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+        SetWindowPos(win, nullptr, 0, 0, 0, 0,
+                     SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        if (!borderless() && !IsZoomed(win)) {
+            if (restoreSize)
+                resizeCentered(beforeFollow.cx, beforeFollow.cy);
+            else if (width < 448 * dpi || height < 320 * dpi)
+                resizeCentered(std::max(width, LONG(448 * dpi)), std::max(height, LONG(320 * dpi)));
+        }
+        followPicture();
+        adapt();
+        redraw();
+    }
     void fullscreen() {
+        hover = -1;
+        auto visible = GetWindowLongPtr(win, GWL_STYLE) & WS_VISIBLE;
         full = !full;
         if (full) {
             GetWindowPlacement(win, &saved);
             MONITORINFO info{sizeof(info)};
             GetMonitorInfo(MonitorFromWindow(win, MONITOR_DEFAULTTONEAREST), &info);
             auto r = info.rcMonitor;
-            SetWindowLongPtr(win, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+            SetWindowLongPtr(win, GWL_STYLE, WS_POPUP | visible);
             SetWindowPos(win, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED);
         } else {
-            SetWindowLongPtr(win, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+            auto style = borderless() ? WS_OVERLAPPEDWINDOW & ~WS_CAPTION : WS_OVERLAPPEDWINDOW;
+            SetWindowLongPtr(win, GWL_STYLE, style | visible);
+            if (!visible)
+                saved.showCmd = SW_HIDE;
             SetWindowPlacement(win, &saved);
             SetWindowPos(win, nullptr, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
+            followPicture();
         }
         adapt();
         redraw();
@@ -633,8 +732,16 @@ struct App {
             m.add(choices, ThemeFirst + i, themes[i].name, L"", L"", i == themeIndex, themes[i].accent);
         m.add(root, SetDefaults, L"重置默认打开方式…", L"\uE713");
         m.add(root, Full, full ? L"退出全屏" : L"全屏", full ? L"\uE73F" : L"\uE740", L"F11");
+        if (!full && (pic || borderless())) {
+            constexpr LPCWSTR names[] = {L"关闭", L"固定窗口比例", L"窗口跟随图片"};
+            auto frameMenu = m.branch(L"无边框模式", L"\uE91B", names[borderMode - BorderOff]);
+            for (auto mode : {BorderOff, BorderFixed, BorderFollow})
+                m.add(frameMenu, mode, names[mode - BorderOff], L"", L"", mode == borderMode);
+        }
+        m.add(root, PinWindow, L"窗口置顶", L"\uE718", L"", pinned());
         m.add(root, About, L"关于和更新", L"\uE946", currentVersion);
     }
+    bool pinned() const { return (GetWindowLongPtr(win, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0; }
     bool trackingMenu = false;
     std::future<wstring> updateCheck;
     void menu() {
@@ -744,6 +851,15 @@ struct App {
             return chooseFolder();
         if (a == Full)
             return fullscreen();
+        if (a == ToggleBorderless)
+            return setBorderMode(borderless() ? BorderOff : lastBorderMode);
+        if (a >= BorderOff && a <= BorderFollow)
+            return setBorderMode(a);
+        if (a == PinWindow) {
+            SetWindowPos(win, pinned() ? HWND_NOTOPMOST : HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            return redraw();
+        }
         if (a == More)
             return menu();
         if (files.empty())
@@ -815,6 +931,7 @@ struct App {
         case Right:
             turns = (turns + (a == Right ? 1 : 3)) % 4;
             std::swap(mx, my);
+            followPicture();
             break;
         case Mirror:
             mx = -mx;
@@ -833,10 +950,12 @@ struct App {
         redraw();
     }
 
-    float unit() const { return std::min(42.f, (W / dpi - 24) / 11.25f); }
+    static constexpr float toolbarUnits = buttonCount + .75f + .5f + .4f + .6f;
+    float unit() const { return std::min(42.f, (W / dpi - 24) / toolbarUnits); }
     D2D1_RECT_F button(int i) const {
-        float u = unit(), x = W / dpi / 2 - 5.625f * u;
-        x += u * (i + (i > 2 ? .75f : 0) + (i >= 4 ? .5f : 0) + (i >= 6 ? .4f : 0) + (i >= 8 ? .6f : 0));
+        float u = unit(), x = (W / dpi - toolbarUnits * u) / 2;
+        x += u * (i + (i > 2 ? .75f : 0) + (i >= 4 ? .5f : 0) + (i >= 6 ? .4f : 0) +
+                  (buttons[i].action == Recycle ? .6f : 0));
         return RectF(x, H / dpi - 49, x + u * (buttons[i].action == Actual ? 1.75f : 1), H / dpi - 13);
     }
     int hit(float x, float y) const {
@@ -848,7 +967,7 @@ struct App {
             }
             return -1;
         }
-        if (!full)
+        if (!imageOnly())
             for (int i = 0; i < buttonCount; i++) {
                 auto r = button(i);
                 if (x >= r.left * dpi && x < r.right * dpi && y >= r.top * dpi && y < r.bottom * dpi)
@@ -862,15 +981,18 @@ struct App {
         if (pic && hasInfo())
             info(w, b);
         auto base = Matrix3x2F::Scale(dpi, dpi);
-        for (auto group : {std::pair{0, 3}, std::pair{4, 5}, std::pair{6, 7}, std::pair{8, 8}}) {
+        const bool topmost = pinned();
+        for (auto group : {std::pair{0, 3}, std::pair{4, 5}, std::pair{6, buttonCount - 2},
+                           std::pair{buttonCount - 1, buttonCount - 1}}) {
             auto l = button(group.first), r = button(group.second);
             g.rect(RectF(l.left - 3, l.top - 3, r.right + 3, l.bottom + 3), colors.panel, 14);
         }
         for (int i = 0; i < buttonCount; i++) {
             auto r = button(i);
             Action cmd = buttons[i].action;
-            bool selected = pic && ((cmd == Fit && fit) || (cmd == Actual && !fit && z == 1));
-            bool muted = !pic && cmd != Full && cmd != More;
+            bool selected = cmd == PinWindow ? topmost
+                                             : pic && ((cmd == Fit && fit) || (cmd == Actual && !fit && z == 1));
+            bool muted = !pic && cmd != Full && cmd != PinWindow && cmd != More;
             if (selected || hover == i)
                 g.rect(RectF(r.left + 1, r.top, r.right - 1, r.bottom),
                        selected ? colors.accent : colors.hover, 11);
@@ -902,6 +1024,13 @@ struct App {
                     }
                 if (cmd == Fit)
                     g.dc->FillRectangle(RectF(-3, -2, 3, 2), g.brush.Get());
+            } else if (cmd == ToggleBorderless) {
+                g.dc->DrawRoundedRectangle(RoundedRect(RectF(-8, -6, 8, 6), 1.5f, 1.5f), g.brush.Get(), 1.5f);
+                g.dc->FillEllipse(Ellipse(Point2F(-4, -2.5f), 1.3f, 1.3f), g.brush.Get());
+                line(-7.5f, 4, -3.5f, .5f);
+                line(-3.5f, .5f, -1, 2.5f);
+                line(-1, 2.5f, 3.5f, -2);
+                line(3.5f, -2, 7.5f, 2);
             } else if (cmd == More) {
                 for (float a : {-6.f, 0.f, 6.f})
                     g.dc->FillEllipse(Ellipse(Point2F(a, 0), 1.5f, 1.5f), g.brush.Get());
@@ -917,7 +1046,8 @@ struct App {
             float x = std::clamp((r.left + r.right) / 2, 84.f, std::max(84.f, w - 84));
             auto tip = RectF(x - 79, b - 43, x + 79, b - 9);
             g.rect(tip, colors.hover, 9);
-            g.label(buttons[hover].name, tip, colors.text, g.body.Get());
+            auto &btn = buttons[hover];
+            g.label(btn.action == PinWindow && topmost ? L"取消置顶" : btn.name, tip, colors.text, g.body.Get());
         }
     }
     void paint(const RECT *dirty = nullptr) {
@@ -925,7 +1055,7 @@ struct App {
             return;
         // Keep one device across mixed directories. Switching it for every
         // animated file can leave large driver allocations resident.
-        bool partial = dirty && !fullPaint && g.compact && pic && g.bitmap && !full &&
+        bool partial = dirty && !fullPaint && g.compact && pic && g.bitmap && !imageOnly() &&
                        dirty->top >= controlsRect().top && g.width == UINT(W) && g.height == UINT(H);
         fullPaint = false;
         bool useGpu = W * H > 2600000;
@@ -952,7 +1082,7 @@ struct App {
             dc->SetTransform(Matrix3x2F::Identity());
             dc->PushAxisAlignedClip(RectF(0, float(controlsRect().top), W, H), D2D1_ANTIALIAS_MODE_ALIASED);
         }
-        dc->Clear(ColorF(full ? 0x000000 : colors.canvas));
+        dc->Clear(ColorF(imageOnly() ? 0x000000 : colors.canvas));
         float w = W / dpi, b = bottom() / dpi;
         auto base = Matrix3x2F::Scale(dpi, dpi);
         if (pic && g.bitmap) {
@@ -977,13 +1107,13 @@ struct App {
                         g.body.Get());
         }
         dc->SetTransform(base);
-        if (!full)
+        if (!imageOnly())
             toolbar(w, b);
-        if (pic && loading && !message.empty()) {
+        if (!borderless() && pic && loading && !message.empty()) {
             auto tip = RectF(w / 2 - 62, 18, w / 2 + 62, 54);
             g.rect(tip, colors.panel, 18);
             g.label(message, tip, colors.text, g.body.Get());
-        } else if (boundaryUntil > GetTickCount64()) {
+        } else if (!borderless() && boundaryUntil > GetTickCount64()) {
             auto tip = RectF(w / 2 - 62, 18, w / 2 + 62, 54);
             g.rect(tip, colors.panel, 18);
             g.label(index == 0 ? L"已到第一张" : L"已到最后一张", tip, colors.text, g.body.Get());
@@ -1084,6 +1214,7 @@ struct App {
                 message = pic                   ? L""
                           : hr == E_OUTOFMEMORY ? L"图片或动画超出解码内存限制"
                                                 : L"无法打开图片，请检查文件或系统解码器";
+                followPicture();
                 adapt();
                 timer();
                 redraw();
@@ -1144,8 +1275,45 @@ struct App {
                 redraw();
             }
             return 0;
+        case WM_SIZING:
+            // Fixed mode keeps the user's final rectangle across image changes.
+            // Only follow mode constrains the drag to the image aspect ratio.
+            if (borderMode == BorderFollow && pic && !full) {
+                auto &area = *reinterpret_cast<RECT *>(lp);
+                constrainSizing(area, wp);
+                followLength = std::max(area.right - area.left, area.bottom - area.top);
+                return TRUE;
+            }
+            break;
+        case WM_NCCALCSIZE:
+            if (borderless() && !full) {
+                // Keep the native sizing frame but give its pixels to the image.
+                if (IsZoomed(win)) {
+                    auto &area = *reinterpret_cast<RECT *>(lp);
+                    MONITORINFO info{sizeof(info)};
+                    if (GetMonitorInfo(MonitorFromRect(&area, MONITOR_DEFAULTTONEAREST), &info))
+                        area = info.rcWork;
+                }
+                return 0;
+            }
+            break;
+        case WM_NCHITTEST:
+            if (borderless() && !full) {
+                if (IsZoomed(win))
+                    return HTCLIENT;
+                ScreenToClient(win, &p);
+                float edge = 6 * dpi;
+                bool left = p.x < edge, right = p.x >= W - edge;
+                if (p.y < edge)
+                    return left ? HTTOPLEFT : right ? HTTOPRIGHT : HTTOP;
+                if (p.y >= H - edge)
+                    return left ? HTBOTTOMLEFT : right ? HTBOTTOMRIGHT : HTBOTTOM;
+                return left ? HTLEFT : right ? HTRIGHT : HTCLIENT;
+            }
+            break;
         case WM_GETMINMAXINFO:
-            reinterpret_cast<MINMAXINFO *>(lp)->ptMinTrackSize = {LONG(448 * dpi), LONG(320 * dpi)};
+            reinterpret_cast<MINMAXINFO *>(lp)->ptMinTrackSize =
+                borderless() ? POINT{LONG(48 * dpi), LONG(48 * dpi)} : POINT{LONG(448 * dpi), LONG(320 * dpi)};
             return 0;
         case WM_DPICHANGED: {
             setWindowIcons(HIWORD(wp));
@@ -1226,7 +1394,10 @@ struct App {
             int i = hit(float(p.x), float(p.y));
             if (i >= 0)
                 action(files.empty() ? (i == 1 ? OpenFolder : Open) : buttons[i].action);
-            else if (pic && p.y < bottom()) {
+            else if (borderless() && !full && (fit || !pic || (wp & MK_SHIFT))) {
+                ClientToScreen(win, &p);
+                SendMessage(win, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(p.x, p.y));
+            } else if (pic && p.y < bottom()) {
                 drag = true;
                 last = p;
                 SetCapture(win);
@@ -1240,6 +1411,16 @@ struct App {
         case WM_CAPTURECHANGED:
             drag = false;
             return 0;
+        case WM_SETCURSOR: {
+            // Choose the hand before DefWindowProc restores the class arrow.
+            POINT cursor{};
+            if (LOWORD(lp) == HTCLIENT && GetCursorPos(&cursor) && ScreenToClient(win, &cursor) &&
+                hit(float(cursor.x), float(cursor.y)) >= 0) {
+                SetCursor(LoadCursor(nullptr, IDC_HAND));
+                return TRUE;
+            }
+            break;
+        }
         case WM_MOUSEMOVE: {
             if (drag) {
                 dx += p.x - last.x;
@@ -1249,8 +1430,6 @@ struct App {
                 redraw();
             }
             int i = hit(float(p.x), float(p.y));
-            if (i >= 0)
-                SetCursor(LoadCursor(nullptr, IDC_HAND));
             if (i != hover) {
                 int previous = hover;
                 hover = i;
@@ -1290,10 +1469,18 @@ struct App {
                     action(Recycle);
                 break;
             case VK_ESCAPE:
+                if (lp & (1LL << 30))
+                    break;
                 if (full)
                     fullscreen();
+                else if (borderless())
+                    setBorderMode(BorderOff);
                 else
                     DestroyWindow(win);
+                break;
+            case 'B':
+                if (!(lp & (1LL << 30)))
+                    action(ToggleBorderless);
                 break;
             case VK_F11:
             case VK_RETURN:

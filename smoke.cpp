@@ -238,7 +238,7 @@ static bool popupTest(App &app, const Path &path) {
             m.draw(dc, {0, y, 264, y + height}, row, i == 1);
             y += height;
         }
-        if (branches != 5)
+        if (branches != 6)
             return false;
         for (bool failure : {false, true}) {
             RecycleDialog prompt(owner, app.colors, path, failure);
@@ -313,7 +313,7 @@ static ULONGLONG cpuUs() {
     return (ticks(kernel) + ticks(user)) / 10;
 }
 int wmain(int argc, wchar_t **argv) {
-    if (argc != 2)
+    if (argc != 2 && !(argc == 3 && fs::is_regular_file(argv[1]) && fs::is_regular_file(argv[2])))
         return 1;
     Apartment com;
     App app;
@@ -424,6 +424,18 @@ int wmain(int argc, wchar_t **argv) {
         DestroyWindow(hwnd);
         return 0;
     }
+    auto wait = [&](auto done) {
+        auto deadline = GetTickCount64() + 10000;
+        while (!done()) {
+            MSG m;
+            while (PeekMessage(&m, nullptr, 0, 0, PM_REMOVE))
+                DispatchMessage(&m);
+            if (GetTickCount64() > deadline)
+                return false;
+            Sleep(5);
+        }
+        return true;
+    };
     if (fs::is_regular_file(argv[1])) {
         auto start = GetTickCount64();
         app.open(argv[1]);
@@ -550,7 +562,145 @@ int wmain(int argc, wchar_t **argv) {
                     return 23;
             }
         }
-        std::cout << "Compact layout PASS" << std::endl;
+        int pin = -1, borderButton = -1;
+        for (int i = 0; i < buttonCount; ++i)
+            if (buttons[i].action == PinWindow)
+                pin = i;
+            else if (buttons[i].action == ToggleBorderless)
+                borderButton = i;
+        if (pin < 0 || borderButton < 0 || app.pinned())
+            return 94;
+        auto clickButton = [&](int i) {
+            auto r = app.button(i);
+            SendMessage(hwnd, WM_LBUTTONDOWN, 0,
+                        MAKELPARAM(int((r.left + r.right) * app.dpi / 2), int((r.top + r.bottom) * app.dpi / 2)));
+        };
+        for (bool expected : {true, false}) {
+            clickButton(pin);
+            app.paint();
+            ActionsMenu menu(app.colors, 96);
+            app.populateMenu(menu);
+            auto state = GetMenuState(menu.root, PinWindow, MF_BYCOMMAND);
+            if (app.pinned() != expected || state == UINT(-1) || bool(state & MF_CHECKED) != expected)
+                return 95;
+        }
+        std::cout << "Compact layout and window pin PASS" << std::endl;
+        RECT before{}, after{}, canvas{};
+        GetWindowRect(hwnd, &before);
+        clickButton(borderButton);
+        SendMessage(hwnd, WM_KEYDOWN, 'B', 1LL << 30);
+        GetWindowRect(hwnd, &after);
+        GetClientRect(hwnd, &canvas);
+        if (app.borderMode != BorderFixed || !EqualRect(&before, &after) || app.bottom() != app.H ||
+            canvas.right != after.right - after.left || canvas.bottom != after.bottom - after.top ||
+            (GetWindowLongPtr(hwnd, GWL_STYLE) & WS_CAPTION) || app.hit(app.W / 2, app.H - 30 * app.dpi) >= 0)
+            return 96;
+        app.paint();
+        if (SendMessage(hwnd, WM_NCHITTEST, 0, MAKELPARAM(after.left + 1, after.top + 1)) != HTTOPLEFT)
+            return 97;
+        auto resizeFixed = [&](WPARAM edge, RECT target) {
+            RECT proposed = target;
+            SendMessage(hwnd, WM_SIZING, edge, LPARAM(&proposed));
+            if (!EqualRect(&target, &proposed))
+                return false;
+            SetWindowPos(hwnd, nullptr, proposed.left, proposed.top, proposed.right - proposed.left,
+                         proposed.bottom - proposed.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            SendMessage(hwnd, WM_EXITSIZEMOVE, 0, 0);
+            RECT actual{};
+            GetWindowRect(hwnd, &actual);
+            return EqualRect(&actual, &target) != FALSE;
+        };
+        before.right -= 90;
+        if (!resizeFixed(WMSZ_RIGHT, before))
+            return 101;
+        before.bottom -= 35;
+        if (!resizeFixed(WMSZ_BOTTOM, before))
+            return 110;
+        before.right += 42;
+        before.bottom -= 25;
+        if (!resizeFixed(WMSZ_BOTTOMRIGHT, before))
+            return 111;
+        app.action(Right);
+        GetWindowRect(hwnd, &after);
+        if (!EqualRect(&before, &after))
+            return 112;
+        app.action(Left);
+        std::cout << "Free resize and fixed window after rotation PASS" << std::endl;
+        SendMessage(hwnd, WM_KEYDOWN, VK_F11, 0);
+        if (!app.full)
+            return 99;
+        SendMessage(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+        GetWindowRect(hwnd, &after);
+        if (app.full || !app.borderless() || !EqualRect(&before, &after) ||
+            (GetWindowLongPtr(hwnd, GWL_STYLE) & WS_CAPTION))
+            return 100;
+        SendMessage(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+        GetWindowRect(hwnd, &after);
+        if (!IsWindow(hwnd) || app.borderless() || !EqualRect(&before, &after) || app.bottom() >= app.H ||
+            !(GetWindowLongPtr(hwnd, GWL_STYLE) & WS_CAPTION))
+            return 98;
+        auto matchesImage = [&] {
+            return app.borderMode == BorderFollow &&
+                   std::abs(app.W * app.ih() - app.H * app.iw()) <= std::max(app.iw(), app.ih());
+        };
+        app.action(BorderFollow);
+        if (!matchesImage())
+            return 102;
+        GetWindowRect(hwnd, &after);
+        GetClientRect(hwnd, &canvas);
+        for (auto edge : {WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT}) {
+            bool left = edge == WMSZ_TOPLEFT || edge == WMSZ_BOTTOMLEFT;
+            bool top = edge == WMSZ_TOPLEFT || edge == WMSZ_TOPRIGHT;
+            LONG width = canvas.right, height = canvas.bottom;
+            for (int step = 1; step <= 60; ++step) {
+                RECT target = after;
+                (left ? target.left : target.right) += left ? -step : step;
+                (top ? target.top : target.bottom) += top ? -step / 4 : step / 4;
+                RECT sized = target;
+                SendMessage(hwnd, WM_SIZING, edge, LPARAM(&sized));
+                if ((left ? sized.right != after.right : sized.left != after.left) ||
+                    (top ? sized.bottom != after.bottom : sized.top != after.top) ||
+                    sized.right - sized.left < width || sized.bottom - sized.top < height ||
+                    std::abs((sized.right - sized.left) - (sized.bottom - sized.top) * app.imageRatio()) >
+                        .51 * (1 + app.imageRatio()))
+                    return 108;
+                width = sized.right - sized.left;
+                height = sized.bottom - sized.top;
+                SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(width, height));
+                SendMessage(hwnd, WM_SIZING, edge, LPARAM(&target));
+                if (!EqualRect(&sized, &target))
+                    return 109;
+            }
+            SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(canvas.right, canvas.bottom));
+        }
+        std::cout << "Stable sizing at all four corners PASS" << std::endl;
+        app.action(Right);
+        if (!matchesImage())
+            return 103;
+        app.action(Left);
+        app.action(BorderOff);
+        SendMessage(hwnd, WM_KEYDOWN, 'B', 0);
+        if (!matchesImage())
+            return 104;
+        if (argc == 3) {
+            app.open(argv[2]);
+            if (!wait([&] { return !app.loading; }) || !app.pic || !matchesImage())
+                return 105;
+            app.action(BorderFixed);
+            GetWindowRect(hwnd, &before);
+            before.right += 37;
+            if (!resizeFixed(WMSZ_RIGHT, before))
+                return 113;
+            app.open(argv[1]);
+            if (!wait([&] { return !app.loading; }) || !app.pic)
+                return 106;
+            GetWindowRect(hwnd, &after);
+            if (!EqualRect(&before, &after))
+                return 107;
+            std::cout << "Follow and fixed modes across images PASS" << std::endl;
+        }
+        app.action(BorderOff);
+        std::cout << "Borderless modes, resizing, rotation and restore PASS" << std::endl;
         SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(2560, 1440));
         app.paint();
         if (!app.g.accelerated || !app.g.bitmap)
@@ -563,18 +713,6 @@ int wmain(int argc, wchar_t **argv) {
         DestroyWindow(hwnd);
         return app.g.bitmap ? 0 : 11;
     }
-    auto wait = [&](auto done) {
-        auto deadline = GetTickCount64() + 10000;
-        while (!done()) {
-            MSG m;
-            while (PeekMessage(&m, nullptr, 0, 0, PM_REMOVE))
-                DispatchMessage(&m);
-            if (GetTickCount64() > deadline)
-                return false;
-            Sleep(5);
-        }
-        return true;
-    };
     if (wstring(argv[1]) == L"--recycle-test") {
         // Create an exclusive, disposable directory and three tiny GIFs.
         Path dir = app.preferences.parent_path() / L"recycle-fixtures";

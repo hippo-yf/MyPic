@@ -110,7 +110,8 @@ struct AboutDialog : PopupStyle {
         auto iconHandle = static_cast<HICON>(LoadImage(GetModuleHandle(nullptr), MAKEINTRESOURCE(101),
                                                        IMAGE_ICON, px(54), px(54), LR_SHARED));
         DrawIconEx(dc, px(24), px(19), iconHandle, px(54), px(54), 0, nullptr, DI_NORMAL);
-        text(dc, rect(94, 16, 424, 47), L"MyPic", title, c.text);
+        text(dc, rect(94, 16, 240, 47), L"MyPic", title, c.text);
+        text(dc, rect(240, 16, 424, 47), L"作者  Hippo-yf", body, c.secondary, DT_RIGHT);
         text(dc, rect(94, 46, 424, 74), wstring(L"当前版本  ") + currentVersion + L"   ·   Windows x64",
              body, c.secondary);
         box(dc, rect(24, 88, 424, 176), c.canvas, 12);
