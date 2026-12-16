@@ -9,6 +9,8 @@
   &nbsp; · &nbsp; <a href="#从源码构建">从源码构建</a>
 </p>
 
+**自用工具，不接受任何issue和PR，有问题去（[B站](https://www.bilibili.com/video/BV1y7CUzTEa5)）留言，符合我习惯的需求我会酌情添加，不会满足所有人。**
+
 ## 技术路线与优势
 
 MyPic 用 **C++20 和 Win32** 构建原生界面，在后台解码图片，由 **Direct2D** 绘制。JPEG 和 WebP 分别使用 libjpeg-turbo 和 libwebp，其他常见格式交给 Windows 图像组件（WIC）。
@@ -59,4 +61,19 @@ cmake --build build --config Release --target MyPic
 
 生成的程序位于 `Bin/MyPic.exe`。
 
-[第三方许可](deps/licenses) · This software is based in part on the work of the Independent JPEG Group.
+## 许可证
+
+Copyright © 2026 Hippo-yf
+
+MyPic 采用 [GNU 通用公共许可证第 3 版](LICENSE)（仅限第 3 版，`GPL-3.0-only`）。你可以依照该许可证使用、修改和再分发本软件。本软件按现状提供，在适用法律允许的范围内不提供任何担保。
+
+在 [GitHub 发布页](https://github.com/hippo-yf/MyPic/releases) 选择与便携包版本相同的标签，下载该版本的源代码（Source code）。构建步骤见上文。
+
+### 第三方组件
+
+以下组件保留各自的版权声明及许可条款。仓库中的许可文件位于 [deps/licenses](deps/licenses)，便携包中位于 `licenses/`。
+
+- [libjpeg-turbo 3.1.3 源码](https://github.com/libjpeg-turbo/libjpeg-turbo/tree/3.1.3) · IJG 和 BSD-3-Clause
+- [libwebp 1.6.0 源码](https://github.com/webmproject/libwebp/tree/v1.6.0) · BSD-3-Clause
+
+This software is based in part on the work of the Independent JPEG Group.

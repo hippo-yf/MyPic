@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Hippo-yf
+// SPDX-License-Identifier: GPL-3.0-only
+
 #include "actions_menu.h"
 #include "about.h"
 #include "associations.h"
