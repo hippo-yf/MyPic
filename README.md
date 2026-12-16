@@ -1,7 +1,7 @@
 <p align="center">
   <img src="artwork/viewer.png" width="88" alt="MyPic 图标">
 </p>
-<h1 align="center">MyPic</h1>
+<h1 align="center">MyPic 简洁、美观、顺手的看图软件</h1>
 <p align="center">Windows 11 x64 原生看图工具 · 免安装 · 解压即用</p>
 <p align="center">
   <strong><a href="https://github.com/hippo-yf/MyPic/releases/download/1.0.3/MyPic-1.0.3-Windows-x64-Portable.zip">↓ 下载 1.0.3 便携版</a></strong>
