@@ -315,6 +315,8 @@ static ULONGLONG cpuUs() {
 int wmain(int argc, wchar_t **argv) {
     if (argc != 2 && !(argc == 3 && fs::is_regular_file(argv[1]) && fs::is_regular_file(argv[2])))
         return 1;
+    if (wstring(argv[1]) == L"--focus-test")
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     Apartment com;
     App app;
     WNDCLASSEX wc{sizeof(WNDCLASSEX)};
@@ -333,6 +335,55 @@ int wmain(int argc, wchar_t **argv) {
     RECT client{};
     GetClientRect(hwnd, &client);
     SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(client.right, client.bottom));
+    if (wstring(argv[1]) == L"--focus-test") {
+        HWND other = CreateWindow(L"STATIC", L"Focus test", WS_OVERLAPPEDWINDOW, 940, 50, 180, 120,
+                                  nullptr, nullptr, wc.hInstance, nullptr);
+        if (!other)
+            return 126;
+        app.files = {L"focus.png"};
+        app.pic = std::make_shared<Image>();
+        app.pic->width = 90;
+        app.pic->height = 65;
+        app.pic->area = {0, 0, 90, 65};
+        app.pic->frames.push_back({Bytes(90 * 65 * 4, 255)});
+        ShowWindow(hwnd, SW_SHOW);
+        ShowWindow(other, SW_SHOWNOACTIVATE);
+        auto checkTop = [&] {
+            DwmFlush();
+            RECT outer{}, inner{};
+            GetWindowRect(hwnd, &outer);
+            GetClientRect(hwnd, &inner);
+            HDC dc = GetWindowDC(hwnd);
+            auto pixel = GetPixel(dc, inner.right / 2, 6);
+            ReleaseDC(hwnd, dc);
+            BOOL rendered = FALSE;
+            DwmGetWindowAttribute(hwnd, DWMWA_NCRENDERING_ENABLED, &rendered, sizeof(rendered));
+            return !rendered && inner.bottom == outer.bottom - outer.top && pixel == RGB(255, 255, 255);
+        };
+        for (auto mode : {BorderFixed, BorderFollow}) {
+            app.action(mode);
+            for (bool top : {true, false}) {
+                SetActiveWindow(hwnd);
+                app.action(PinWindow);
+                UpdateWindow(hwnd);
+                if (app.pinned() != top || GetActiveWindow() != hwnd || !checkTop())
+                    return 127;
+                SetActiveWindow(other);
+                if (GetActiveWindow() != other || !checkTop())
+                    return 128;
+            }
+        }
+        app.action(BorderOff);
+        GetClientRect(hwnd, &client);
+        RECT restored{};
+        GetWindowRect(hwnd, &restored);
+        if (!(GetWindowLongPtr(hwnd, GWL_STYLE) & WS_CAPTION) || client.bottom >= restored.bottom - restored.top)
+            return 129;
+        DestroyWindow(other);
+        DestroyWindow(hwnd);
+        std::cout << "Borderless focus changes PASS" << std::endl;
+        return 0;
+    }
     if (wstring(argv[1]) == L"--check-update") {
         auto tag = latestRelease();
         std::wcout << L"Current: " << currentVersion << L", GitHub: " << tag << std::endl;

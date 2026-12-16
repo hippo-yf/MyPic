@@ -672,6 +672,10 @@ struct App {
         hover = -1;
         auto style = GetWindowLongPtr(win, GWL_STYLE);
         SetWindowLongPtr(win, GWL_STYLE, borderless() ? style & ~WS_CAPTION : style | WS_CAPTION);
+        // WS_THICKFRAME is needed for resizing, but DWM can otherwise repaint
+        // the top of the image as an inactive frame when focus changes.
+        auto policy = borderless() ? DWMNCRP_DISABLED : DWMNCRP_USEWINDOWSTYLE;
+        DwmSetWindowAttribute(win, DWMWA_NCRENDERING_POLICY, &policy, sizeof(policy));
         COLORREF border = borderless() ? DWMWA_COLOR_NONE : DWMWA_COLOR_DEFAULT;
         DwmSetWindowAttribute(win, DWMWA_BORDER_COLOR, &border, sizeof(border));
         auto corner = borderless() ? DWMWCP_DONOTROUND : DWMWCP_DEFAULT;
@@ -1331,6 +1335,14 @@ struct App {
                 followLength = std::max(area.right - area.left, area.bottom - area.top);
                 return TRUE;
             }
+            break;
+        case WM_NCACTIVATE:
+            if (borderless() && !IsIconic(win))
+                return DefWindowProc(win, msg, wp, -1); // Update activation without painting the frame.
+            break;
+        case WM_NCPAINT:
+            if (borderless() && !IsIconic(win))
+                return 0;
             break;
         case WM_NCCALCSIZE:
             if (borderless() && !full) {
