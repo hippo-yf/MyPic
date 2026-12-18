@@ -113,6 +113,8 @@ struct App {
     bool imageOnly() const { return full || borderless(); }
     float W = 0, H = 0, dpi = 1, z = 1, dx = 0, dy = 0, mx = 1, my = 1;
     int turns = 0, hover = -1;
+    int captionHot = -1, captionPressed = -1;
+    bool captionVisible = false;
     POINT last{};
     WINDOWPLACEMENT saved{sizeof(WINDOWPLACEMENT)};
     wstring message;
@@ -160,6 +162,43 @@ struct App {
     }
     RECT controlsRect() const { return {0, std::max(0L, LONG(bottom() - 46 * dpi)), LONG(W), LONG(H)}; }
     UiSurface welcomeMark;
+    RECT captionButton(int i) const {
+        float size = std::clamp(20 * dpi + std::min(W / 50, H / 32), 32 * dpi, 52 * dpi);
+        LONG width = std::min(std::lround(size), std::max(1L, LONG(W) / 3));
+        LONG right = LONG(W) - (2 - i) * width;
+        return {right - width, 0, right, std::min(LONG(H), std::lround(size * .75f))};
+    }
+    int captionHit(POINT p) const {
+        if (imageOnly())
+            for (int i = 0; i < 3; ++i) {
+                auto r = captionButton(i);
+                if (PtInRect(&r, p))
+                    return i;
+            }
+        return -1;
+    }
+    void updateCaption(POINT p) {
+        int hot = drag ? -1 : captionHit(p);
+        bool visible = hot >= 0;
+        if (visible != captionVisible || hot != captionHot) {
+            captionVisible = visible;
+            captionHot = hot;
+            redraw();
+        }
+    }
+    template <class Draw> void drawCaption(Draw draw) const {
+        if (!captionVisible || !imageOnly())
+            return;
+        LPCWSTR symbols[] = {L"\uE921", full || IsZoomed(win) ? L"\uE923" : L"\uE922", L"\uE8BB"};
+        for (int i = 0; i < 3; ++i) {
+            bool hot = captionHot == i;
+            bool close = hot && i == 2;
+            auto r = captionButton(i);
+            float iconSize = std::min(r.bottom * .45f, (r.right - r.left) * .72f);
+            draw(r, symbols[i], iconSize, close ? 0xc42b1c : hot ? colors.hover : colors.panel,
+                 close ? 0xffffff : colors.text);
+        }
+    }
     RECT welcomeButton(int i) const {
         auto px = [&](int n) { return int(std::round(n * dpi)); };
         int cx = int(W / 2), cy = int(H / 2);
@@ -275,6 +314,13 @@ struct App {
             DeleteObject(font);
         };
         auto background = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+        drawCaption([&](RECT r, LPCWSTR symbol, float iconSize, UINT bg, UINT fg) {
+            SetDCBrushColor(dc, nativeColor(bg));
+            FillRect(dc, &r, background);
+            text(dc, symbol, r, int(std::round(iconSize / dpi)), FW_NORMAL, nativeColor(fg), L"Segoe Fluent Icons");
+            ExcludeClipRect(dc, r.left, r.top, r.right, r.bottom);
+        });
+        SetDCBrushColor(dc, nativeColor(colors.canvas));
         if (!files.empty()) {
             FillRect(dc, &bounds, background);
             if (!message.empty())
@@ -655,7 +701,7 @@ struct App {
             r.bottom = r.top + h;
     }
     void setBorderMode(Action mode) {
-        if (full || mode == borderMode || (mode != BorderOff && !pic))
+        if (full || mode == borderMode)
             return;
         if (mode == BorderFollow && IsZoomed(win))
             ShowWindow(win, SW_RESTORE);
@@ -694,6 +740,50 @@ struct App {
         followPicture();
         adapt();
         redraw();
+    }
+    // Keep Windows workspace coordinates paired with SetWindowPlacement.
+    // Fullscreen has its own flag so Esc can restore the underlying window.
+    struct WindowState {
+        RECT normal;
+        SIZE beforeFollow;
+        LONG followLength;
+        UINT border, fullscreen, maximized;
+    };
+    void saveWindowState() const {
+        if (preferences.empty())
+            return;
+        WINDOWPLACEMENT placement = saved;
+        if (!full && !GetWindowPlacement(win, &placement))
+            return;
+        bool maximized = placement.showCmd == SW_SHOWMAXIMIZED ||
+                         (placement.showCmd == SW_SHOWMINIMIZED && (placement.flags & WPF_RESTORETOMAXIMIZED));
+        WindowState state{placement.rcNormalPosition, beforeFollow, followLength,
+                          UINT(borderMode - BorderOff), full, maximized};
+        WritePrivateProfileStructW(L"Window", L"State", &state, sizeof(state), preferences.c_str());
+    }
+    int restoreWindowState(int show) {
+        WindowState state{};
+        if (preferences.empty() ||
+            !GetPrivateProfileStructW(L"Window", L"State", &state, sizeof(state), preferences.c_str()) ||
+            IsRectEmpty(&state.normal) || state.border > UINT(BorderFollow - BorderOff) ||
+            state.fullscreen > 1 || state.maximized > 1)
+            return show;
+        WINDOWPLACEMENT placement{sizeof(placement)};
+        placement.showCmd = SW_HIDE;
+        placement.rcNormalPosition = state.normal;
+        setBorderMode(Action(BorderOff + state.border));
+        SetWindowPlacement(win, &placement);
+        if (borderMode == BorderFollow) {
+            beforeFollow = state.beforeFollow;
+            followLength = state.followLength;
+        }
+        if (state.fullscreen) {
+            fullscreen();
+            saved.showCmd = state.maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+        } else if (state.maximized && (show == SW_SHOWNORMAL || show == SW_SHOWDEFAULT || show == SW_SHOW)) {
+            return SW_SHOWMAXIMIZED;
+        }
+        return show;
     }
     void fullscreen() {
         hover = -1;
@@ -761,7 +851,7 @@ struct App {
         m.add(root, TogglePreload, L"预加载下一张", L"\uE896", L"", preload);
         m.add(root, SetDefaults, L"重置默认打开方式…", L"\uE713");
         m.add(root, Full, full ? L"退出全屏" : L"全屏", full ? L"\uE73F" : L"\uE740", L"F11");
-        if (!full && (pic || borderless())) {
+        if (!full) {
             constexpr LPCWSTR names[] = {L"关闭", L"固定窗口比例", L"窗口跟随图片"};
             auto frameMenu = m.branch(L"无边框模式", L"\uE91B", names[borderMode - BorderOff]);
             for (auto mode : {BorderOff, BorderFixed, BorderFollow})
@@ -1157,6 +1247,15 @@ struct App {
             g.rect(tip, colors.panel, 18);
             g.label(index == 0 ? L"已到第一张" : L"已到最后一张", tip, colors.text, g.body.Get());
         }
+        drawCaption([&](RECT r, LPCWSTR symbol, float iconSize, UINT bg, UINT fg) {
+            dc->SetTransform(Matrix3x2F::Identity());
+            g.rect(RectF(float(r.left), 0, float(r.right), float(r.bottom)), bg);
+            float scale = iconSize / 17.f;
+            dc->SetTransform(Matrix3x2F::Scale(scale, scale) *
+                             Matrix3x2F::Translation((r.left + r.right) * .5f, r.bottom * .5f));
+            g.label(symbol, RectF(-11, -11, 11, 11), fg, g.icons.Get());
+            dc->SetTransform(base);
+        });
         if (partial)
             dc->PopAxisAlignedClip();
         check(dc->EndDraw());
@@ -1332,9 +1431,10 @@ struct App {
         case WM_SIZING:
             // Fixed mode keeps the user's final rectangle across image changes.
             // Only follow mode constrains the drag to the image aspect ratio.
-            if (borderMode == BorderFollow && pic && !full) {
+            if (borderMode == BorderFollow && !full) {
                 auto &area = *reinterpret_cast<RECT *>(lp);
-                constrainSizing(area, wp);
+                if (pic)
+                    constrainSizing(area, wp);
                 followLength = std::max(area.right - area.left, area.bottom - area.top);
                 return TRUE;
             }
@@ -1364,10 +1464,15 @@ struct App {
                 if (IsZoomed(win))
                     return HTCLIENT;
                 ScreenToClient(win, &p);
+                if (captionHit(p) >= 0)
+                    return HTCLIENT;
                 float edge = 6 * dpi;
                 bool left = p.x < edge, right = p.x >= W - edge;
+                // Keep diagonal resizing just below the flush close button.
+                if (right && p.y < captionButton(2).bottom + 2 * edge)
+                    return HTTOPRIGHT;
                 if (p.y < edge)
-                    return left ? HTTOPLEFT : right ? HTTOPRIGHT : HTTOP;
+                    return left ? HTTOPLEFT : HTTOP;
                 if (p.y >= H - edge)
                     return left ? HTBOTTOMLEFT : right ? HTBOTTOMRIGHT : HTBOTTOM;
                 return left ? HTLEFT : right ? HTRIGHT : HTCLIENT;
@@ -1385,6 +1490,8 @@ struct App {
             return 0;
         }
         case WM_SIZE:
+            captionVisible = false;
+            captionHot = -1;
             W = LOWORD(lp);
             H = HIWORD(lp);
             KillTimer(win, 6);
@@ -1449,6 +1556,8 @@ struct App {
             return 0;
         }
         case WM_LBUTTONDBLCLK:
+            if (captionHit(p) >= 0)
+                return 0;
             if (p.y < bottom()) {
                 if (pic)
                     fullscreen();
@@ -1456,6 +1565,12 @@ struct App {
             }
             [[fallthrough]];
         case WM_LBUTTONDOWN: {
+            if (int button = captionHit(p); button >= 0) {
+                updateCaption(p);
+                captionPressed = button;
+                SetCapture(win);
+                return 0;
+            }
             int i = hit(float(p.x), float(p.y));
             if (i >= 0)
                 action(files.empty() ? (i == 1 ? OpenFolder : Open) : buttons[i].action);
@@ -1470,10 +1585,27 @@ struct App {
             return 0;
         }
         case WM_LBUTTONUP:
+            if (captionPressed >= 0) {
+                int button = std::exchange(captionPressed, -1);
+                ReleaseCapture();
+                if (captionHit(p) != button)
+                    return 0;
+                updateCaption({-1, -1});
+                if (button == 0)
+                    ShowWindow(win, SW_MINIMIZE);
+                else if (button == 2)
+                    SendMessage(win, WM_CLOSE, 0, 0);
+                else if (full)
+                    fullscreen();
+                else
+                    ShowWindow(win, IsZoomed(win) ? SW_RESTORE : SW_MAXIMIZE);
+                return 0;
+            }
             if (drag)
                 ReleaseCapture();
             return 0;
         case WM_CAPTURECHANGED:
+            captionPressed = -1;
             drag = false;
             return 0;
         case WM_SETCURSOR: {
@@ -1487,6 +1619,14 @@ struct App {
             break;
         }
         case WM_MOUSEMOVE: {
+            if (imageOnly()) {
+                bool wasOverButton = captionHot >= 0;
+                updateCaption(p);
+                if (!wasOverButton && captionHot >= 0) {
+                    TRACKMOUSEEVENT e{sizeof(e), TME_LEAVE, win, 0};
+                    TrackMouseEvent(&e);
+                }
+            }
             if (drag) {
                 dx += p.x - last.x;
                 dy += p.y - last.y;
@@ -1505,6 +1645,8 @@ struct App {
             return 0;
         }
         case WM_MOUSELEAVE:
+            if (captionVisible)
+                updateCaption({-1, -1});
             if (hover == -1)
                 return 0;
             redrawHover(std::exchange(hover, -1));
@@ -1541,7 +1683,7 @@ struct App {
                 else if (borderless())
                     setBorderMode(BorderOff);
                 else
-                    DestroyWindow(win);
+                    SendMessage(win, WM_CLOSE, 0, 0);
                 break;
             case 'B':
                 if (!(lp & (1LL << 30)))
@@ -1611,6 +1753,14 @@ struct App {
                 break;
             }
             return 0;
+        case WM_CLOSE:
+            saveWindowState();
+            DestroyWindow(win);
+            return 0;
+        case WM_ENDSESSION:
+            if (wp)
+                saveWindowState();
+            break;
         case WM_DESTROY:
             PostQuitMessage(0);
             return 0;
@@ -1651,6 +1801,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
                              1120, 760, nullptr, nullptr, instance, &app);
     if (!hwnd)
         return 2;
+    show = app.restoreWindowState(show);
     int argc = 0;
     auto argv = CommandLineToArgvW(GetCommandLine(), &argc);
     if (argc > 1)

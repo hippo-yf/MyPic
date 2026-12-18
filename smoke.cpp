@@ -315,7 +315,7 @@ static ULONGLONG cpuUs() {
 int wmain(int argc, wchar_t **argv) {
     if (argc != 2 && !(argc == 3 && fs::is_regular_file(argv[1]) && fs::is_regular_file(argv[2])))
         return 1;
-    if (wstring(argv[1]) == L"--focus-test")
+    if (wstring(argv[1]) == L"--focus-test" || wstring(argv[1]) == L"--window-state")
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     Apartment com;
     App app;
@@ -335,6 +335,141 @@ int wmain(int argc, wchar_t **argv) {
     RECT client{};
     GetClientRect(hwnd, &client);
     SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(client.right, client.bottom));
+    if (wstring(argv[1]) == L"--window-state") {
+        for (float dpi : {1.f, 1.25f, 1.5f, 2.f}) {
+            App layout;
+            layout.dpi = dpi;
+            layout.full = true;
+            for (int w : {48, 400, 1000, 3840}) {
+                layout.W = w * dpi;
+                layout.H = w * dpi;
+                auto close = layout.captionButton(2);
+                LONG width = w == 48 ? LONG(layout.W) / 3 : std::lround((w == 400 ? 32 : w == 1000 ? 40 : 52) * dpi);
+                if (close.top != 0 || close.right != layout.W || close.right - close.left != width ||
+                    close.bottom != std::lround((w <= 400 ? 24 : w == 1000 ? 30 : 39) * dpi) ||
+                    layout.captionButton(0).left < 0 || layout.captionHit({close.right - 1, 0}) != 2)
+                    return 144;
+            }
+        }
+        std::cout << "Flush caption controls and size limits at 100-200% DPI PASS" << std::endl;
+        wchar_t dir[MAX_PATH]{}, ini[MAX_PATH]{};
+        if (!GetTempPathW(MAX_PATH, dir) || !GetTempFileNameW(dir, L"pic", 0, ini))
+            return 130;
+        struct TempIni {
+            LPCWSTR path;
+            ~TempIni() { DeleteFileW(path); }
+        } temp{ini};
+        DestroyWindow(hwnd);
+        auto create = [&](App &viewer) {
+            auto w = CreateWindow(wc.lpszClassName, L"test", WS_OVERLAPPEDWINDOW, 20, 20, 800, 520,
+                                  nullptr, nullptr, wc.hInstance, &viewer);
+            viewer.preferences = ini;
+            return w;
+        };
+        auto clickCaption = [](App &viewer, int button) {
+            HWND w = viewer.win;
+            auto r = viewer.captionButton(button);
+            LPARAM point = MAKELPARAM((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            SendMessage(w, WM_MOUSEMOVE, 0, point);
+            UpdateWindow(w);
+            if (!viewer.captionVisible || viewer.captionHot != button)
+                return false;
+            SendMessage(w, WM_LBUTTONDOWN, MK_LBUTTON, point);
+            SendMessage(w, WM_LBUTTONUP, 0, point);
+            return true;
+        };
+        for (auto mode : {BorderOff, BorderFixed, BorderFollow}) {
+            for (bool fullscreen : {false, true}) {
+                App first, second;
+                HWND original = create(first);
+                first.files = {L"previous.png"};
+                first.pic = std::make_shared<Image>();
+                first.pic->width = 90;
+                first.pic->height = 65;
+                first.pic->frames.push_back({Bytes(90 * 65 * 4, 255)});
+                first.action(mode);
+                SetWindowPos(original, nullptr, 91, 74, 758, 477, SWP_NOZORDER | SWP_NOACTIVATE);
+                ShowWindow(original, SW_SHOWNORMAL);
+                RECT before{}, after{};
+                GetWindowRect(original, &before);
+                if (fullscreen)
+                    first.fullscreen();
+                if (first.imageOnly()) {
+                    if (!clickCaption(first, 2) || IsWindow(original))
+                        return 135;
+                } else {
+                    SendMessage(original, WM_CLOSE, 0, 0);
+                }
+                HWND restored = create(second);
+                int show = second.restoreWindowState(SW_SHOWNORMAL);
+                ShowWindow(restored, show);
+                if (second.full != fullscreen || second.borderMode != mode || second.pic || !second.files.empty())
+                    return 131;
+                if (fullscreen) {
+                    MONITORINFO info{sizeof(info)};
+                    GetMonitorInfo(MonitorFromWindow(restored, MONITOR_DEFAULTTONEAREST), &info);
+                    GetWindowRect(restored, &after);
+                    if (!EqualRect(&after, &info.rcMonitor))
+                        return 132;
+                    if (!clickCaption(second, 0) || !IsIconic(restored))
+                        return 140;
+                    ShowWindow(restored, SW_RESTORE);
+                    GetWindowRect(restored, &after);
+                    if (!second.full || !EqualRect(&after, &info.rcMonitor))
+                        return 141;
+                    if (!clickCaption(second, 1))
+                        return 136;
+                }
+                GetWindowRect(restored, &after);
+                if (second.full || !IsWindowVisible(restored) || !EqualRect(&before, &after))
+                    return 133;
+                if (second.borderless()) {
+                    auto corner = MAKELPARAM(after.right - 1, after.top);
+                    auto resize = MAKELPARAM(after.right - 1, after.top + second.captionButton(2).bottom + 1);
+                    if (SendMessage(restored, WM_NCHITTEST, 0, corner) != HTCLIENT ||
+                        SendMessage(restored, WM_NCHITTEST, 0, resize) != HTTOPRIGHT)
+                        return 145;
+                    SendMessage(restored, WM_MOUSEMOVE, 0, MAKELPARAM(int(second.W) - 1, 0));
+                    if (!second.captionVisible || second.captionHot != 2)
+                        return 142;
+                    SendMessage(restored, WM_MOUSEMOVE, 0, MAKELPARAM(second.captionButton(2).left + 8, 16));
+                    SendMessage(restored, WM_MOUSELEAVE, 0, 0);
+                    if (second.captionVisible)
+                        return 143;
+                    if (!clickCaption(second, 1) || !IsZoomed(restored) ||
+                        !clickCaption(second, 1) || IsZoomed(restored))
+                        return 137;
+                    if (!clickCaption(second, 0) || !IsIconic(restored))
+                        return 138;
+                    ShowWindow(restored, SW_RESTORE);
+                    auto close = second.captionButton(2);
+                    LPARAM point = MAKELPARAM(close.left + 10, close.top + 10);
+                    SendMessage(restored, WM_MOUSEMOVE, 0, point);
+                    SendMessage(restored, WM_LBUTTONDOWN, MK_LBUTTON, point);
+                    SendMessage(restored, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(120, 120));
+                    SendMessage(restored, WM_LBUTTONUP, 0, MAKELPARAM(120, 120));
+                    if (!IsWindow(restored) || second.captionVisible || !clickCaption(second, 2) || IsWindow(restored))
+                        return 139;
+                } else {
+                    DestroyWindow(restored);
+                }
+            }
+        }
+        for (bool maximize : {false, true}) {
+            App original, restored;
+            HWND first = create(original);
+            ShowWindow(first, maximize ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
+            ShowWindow(first, SW_MINIMIZE);
+            SendMessage(first, WM_CLOSE, 0, 0);
+            HWND second = create(restored);
+            ShowWindow(second, restored.restoreWindowState(SW_SHOWNORMAL));
+            if (IsIconic(second) || bool(IsZoomed(second)) != maximize)
+                return 134;
+            DestroyWindow(second);
+        }
+        std::cout << "Hover controls, placement, border modes, fullscreen, minimized and empty startup PASS" << std::endl;
+        return 0;
+    }
     if (wstring(argv[1]) == L"--focus-test") {
         HWND other = CreateWindow(L"STATIC", L"Focus test", WS_OVERLAPPEDWINDOW, 940, 50, 180, 120,
                                   nullptr, nullptr, wc.hInstance, nullptr);
