@@ -312,7 +312,7 @@ static ULONGLONG cpuUs() {
     auto ticks = [](FILETIME t) { return (ULONGLONG(t.dwHighDateTime) << 32) + t.dwLowDateTime; };
     return (ticks(kernel) + ticks(user)) / 10;
 }
-static bool zoomCheck(App &app, const Path &file) {
+static bool zoomCheck(App &app, const ImageFile &file) {
     app.resetView();
     app.pic = decode(file, {}, {}, {640, 480});
     app.adapt();
@@ -371,7 +371,12 @@ static bool zoomCheck(App &app, const Path &file) {
 
 int wmain(int argc, wchar_t **argv) {
     bool zoomTest = argc == 3 && wstring(argv[1]) == L"--zoom-check";
-    if (!zoomTest && argc != 2 && !(argc == 3 && fs::is_regular_file(argv[1]) && fs::is_regular_file(argv[2])))
+    bool rawWheel = argc == 3 && wstring(argv[1]) == L"--raw-wheel";
+    bool preloadTest = argc == 3 && wstring(argv[1]) == L"--preload-check";
+    bool archiveError = argc == 3 && wstring(argv[1]) == L"--archive-error";
+    bool archiveTest = archiveError || (argc == 3 && wstring(argv[1]) == L"--archive-check");
+    if (!preloadTest && !rawWheel && !zoomTest && !archiveTest && argc != 2 &&
+        !(argc == 3 && fs::is_regular_file(argv[1]) && fs::is_regular_file(argv[2])))
         return 1;
     if (wstring(argv[1]) == L"--focus-test" || wstring(argv[1]) == L"--window-state")
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -394,10 +399,10 @@ int wmain(int argc, wchar_t **argv) {
     GetClientRect(hwnd, &client);
     SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(client.right, client.bottom));
     if (zoomTest) {
-        auto files = folderImages(argv[2], {});
+        auto files = isArchive(argv[2]) ? archiveImages(argv[2], {}) : folderImages(argv[2], {});
         bool ok = !files.empty();
         for (const auto &file : files) {
-            std::cout << file.extension().string();
+            std::cout << file.path.extension().string();
             bool pass = false;
             try {
                 pass = zoomCheck(app, file);
@@ -699,6 +704,159 @@ int wmain(int argc, wchar_t **argv) {
         }
         return true;
     };
+    if (preloadTest) {
+        app.preload = true;
+        app.open(argv[2]);
+        if (!wait([&] { return !app.loading; }) || !app.pic || app.files.size() < 2)
+            return 150;
+        auto starts = app.loader.decodeStarts.load();
+        for (size_t i = 0; i < app.files.size(); ++i) {
+            auto target = app.wrapped(1);
+            std::cout << app.files[target].path.extension().string() << std::flush;
+            if (!wait([&] { return app.loader.hasPreview(app.files[target], app.previewBounds()); }) ||
+                app.loader.prefetchedBytes() > 2 * previewBudget)
+                return 151;
+            auto hits = app.loader.cacheHits.load();
+            app.action(Next);
+            if (!wait([&] { return !app.loading; }) || !app.pic || app.displayedIndex != target ||
+                app.loader.cacheHits != hits + 1 || app.loader.decodeStarts != starts ||
+                app.pic->size() > previewBudget)
+                return 152;
+            app.paint();
+            if (app.pic->animationPreview) {
+                std::cout << " cover" << std::flush;
+                if (!wait([&] { return app.pic && !app.pic->animationPreview; }) || !app.message.empty())
+                    return 153;
+                app.paint();
+            }
+            if (app.pic->frames.size() > 1 && !wait([&] { return app.frame > 0; }))
+                return 154;
+            std::cout << " frames " << app.pic->frames.size() << " PASS" << std::endl;
+        }
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (rawWheel) {
+        app.files = folderImages(argv[2], {});
+        std::erase_if(app.files, [](const ImageFile &f) { return !cameraRaw(f.path); });
+        if (app.files.size() < 4)
+            return 143;
+        app.preload = true;
+        app.request();
+        if (!wait([&] { return !app.loading && app.pic && app.loader.prefetchedBytes(); }))
+            return 144;
+        auto step = [&](int direction) {
+            auto target = app.wrapped(direction);
+            auto hits = app.loader.cacheHits.load();
+            auto starts = app.loader.decodeStarts.load();
+            auto start = std::chrono::steady_clock::now();
+            SendMessage(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, -direction * WHEEL_DELTA), 0);
+            bool delayed = app.wheelDirection != 0;
+            if (!wait([&] { return !app.loading; }) || !app.pic || app.displayedIndex != target)
+                return false;
+            app.paint();
+            auto elapsed = std::chrono::steady_clock::now() - start;
+            std::cout << app.files[target].path.extension().string() << " "
+                      << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()
+                      << " ms, debounce " << delayed << ", hits " << app.loader.cacheHits
+                      << ", foreground decodes " << app.loader.decodeStarts << std::endl;
+            return !delayed && app.loader.cacheHits == hits + 1 && app.loader.decodeStarts == starts &&
+                   app.loader.prefetchedBytes() <= 2 * previewBudget;
+        };
+        auto warm = app.loader.prefetchStarts.load();
+        if (!step(1) || !wait([&] { return app.loader.prefetchStarts > warm; }))
+            return 145;
+        Sleep(120);
+        warm = app.loader.prefetchStarts.load();
+        if (!step(1) || !wait([&] { return app.loader.prefetchStarts > warm; }))
+            return 146;
+        Sleep(80);
+        warm = app.loader.prefetchStarts.load();
+        if (!step(-1) || !wait([&] { return app.loader.prefetchStarts > warm; }))
+            return 147;
+        Sleep(150);
+        if (!step(-1))
+            return 148;
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (archiveTest) {
+        app.preload = true;
+        app.open(argv[2]);
+        if (!wait([&] { return !app.loading; }) || !app.browsingArchive)
+            return 128;
+        if (archiveError) {
+            bool ok = !app.pic && !app.message.empty();
+            if (ok && app.files.size() > 1) {
+                auto error = app.message;
+                auto ready = [&] { return app.loader.hasPreview(app.files[1], app.previewBounds()); };
+                if (!wait(ready) || app.message != error || app.index != 0 || app.pic)
+                    return 155;
+                SendMessage(hwnd, WM_SIZE, SIZE_MINIMIZED, 0);
+                if (app.loader.prefetchedBytes())
+                    return 156;
+                SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(client.right, client.bottom));
+                if (!wait(ready) || app.message != error)
+                    return 157;
+                auto hits = app.loader.cacheHits.load();
+                app.action(Next);
+                ok = wait([&] { return !app.loading; }) && app.pic && app.index == 1 &&
+                     app.message.empty() && app.loader.cacheHits == hits + 1;
+            }
+            DestroyWindow(hwnd);
+            return ok ? 0 : 136;
+        }
+        if (!app.pic || app.files.empty())
+            return 137;
+        static bool prompted;
+        app.confirmDelete = [](HWND, const Path &) { prompted = true; return false; };
+        app.action(Recycle);
+        if (prompted)
+            return 129;
+        auto first = app.pic;
+        for (size_t i = 0; i < app.files.size(); ++i) {
+            if (app.index != i || !app.pic || !app.files[i].archive)
+                return 130;
+            app.paint();
+            auto name = app.files[i].path.u8string();
+            std::cout << reinterpret_cast<const char *>(name.c_str()) << " " << app.pic->sourceWidth()
+                      << "x" << app.pic->sourceHeight() << " frames " << app.pic->frames.size() << std::endl;
+            if (!i && app.files.size() > 1) {
+                if (!wait([&] { return app.loader.prefetchedBytes() > 0; }))
+                    return 131;
+                auto starts = app.loader.decodeStarts.load();
+                auto hits = app.loader.cacheHits.load();
+                SendMessage(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), 0);
+                if (app.wheelDirection || app.loader.cacheHits != hits + 1 ||
+                    !wait([&] { return !app.loading; }) || app.index != 1 || app.loader.decodeStarts != starts)
+                    return 132;
+                SendMessage(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), 0);
+                if (app.wheelDirection || app.loader.cacheHits != hits + 2 ||
+                    !wait([&] { return !app.loading; }) || app.pic != first || app.loader.decodeStarts != starts)
+                    return 133;
+                app.preferences.clear();
+                app.action(TogglePreload);
+                if (app.loader.prefetchedBytes())
+                    return 138;
+                app.action(TogglePreload);
+                // Scroll immediately, while the new preview may still be extracting.
+                SendMessage(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), 0);
+                if (app.wheelDirection || !wait([&] { return !app.loading; }) || app.index != 1 || !app.pic)
+                    return 139;
+                app.action(Prev);
+                if (!wait([&] { return !app.loading; }) || app.pic != first)
+                    return 140;
+            }
+            app.action(Next);
+            if (!wait([&] { return !app.loading; }))
+                return 134;
+        }
+        if (app.index || !app.pic)
+            return 135;
+        DestroyWindow(hwnd);
+        std::cout << "Archive browsing, read-only, wheel cache hits and preload toggle PASS" << std::endl;
+        return 0;
+    }
     if (wstring(argv[1]) == L"--raw-error") {
         auto folder = fs::temp_directory_path() / (L"MyPic-raw-" + std::to_wstring(GetCurrentProcessId()));
         if (!fs::create_directory(folder))
@@ -787,16 +945,31 @@ int wmain(int argc, wchar_t **argv) {
         app.action(InfoAll);
         app.paint();
         float initial = app.bottom();
+        auto expectedBadge = app.pic->rawSource == Image::RawSource::Decoded ? L"RAW"
+                             : app.pic->rawSource == Image::RawSource::EmbeddedPreview ? L"预览"
+                                                                                    : L"";
+        if (app.infoLayout.badge != expectedBadge || cameraRaw(argv[1]) != !app.infoLayout.badge.empty())
+            return 141;
+        auto metadata = app.pic->metadata;
+        app.pic->metadata = {L"ARW  24.45 MiB", L"ILCE-7M3", L"32 mm", L"f/4", L"1/50 s", L"ISO 400",
+                             L"2018-03-13 16:38:13", wstring(200, L'W')};
+        app.measureInfo(432);
+        if (!app.infoLayout.compactText || app.infoLayout.firstWidth() > 408 ||
+            app.infoLayout.secondWidth != 408 || !app.infoLayout.second.ends_with(wstring(200, L'W')))
+            return 142;
+        app.pic->metadata = std::move(metadata);
+        app.infoLayout = {};
         app.action(InfoOff);
         app.paint();
         if (app.hasInfo() || app.bottom() <= initial)
             return 21;
         app.action(InfoBasic);
         app.paint();
-        if (!app.hasInfo() || app.bottom() != initial)
+        if (!app.hasInfo() || app.bottom() != initial || app.infoLayout.badge != expectedBadge ||
+            !app.infoLayout.extra.empty() || !app.infoLayout.second.empty())
             return 22;
         app.action(InfoAll);
-        std::cout << "Metadata modes PASS" << std::endl;
+        std::cout << "Metadata modes, two-line overflow and badge PASS" << std::endl;
         std::cout << app.iw() << "x" << app.ih() << " EXIF " << app.pic->orientation << " load "
                   << decoded - start << " ms, first paint " << painted - decoded << " ms" << std::endl;
         std::cout << "preview " << app.pic->width << "x" << app.pic->height << " bytes " << app.pic->size()
@@ -900,6 +1073,21 @@ int wmain(int argc, wchar_t **argv) {
                 return 95;
         }
         std::cout << "Compact layout and window pin PASS" << std::endl;
+        auto matchesImage = [&] {
+            return app.borderMode == BorderFollow &&
+                   std::abs(app.W * app.ih() - app.H * app.iw()) <= std::max(app.iw(), app.ih());
+        };
+        clickButton(borderButton);
+        if (!matchesImage())
+            return 159;
+        SendMessage(hwnd, WM_KEYDOWN, 'B', 0);
+        SendMessage(hwnd, WM_KEYDOWN, 'B', 0);
+        if (!matchesImage())
+            return 160;
+        app.action(BorderOff);
+        std::cout << "Default borderless mode follows image via button and B PASS" << std::endl;
+        app.action(BorderFixed);
+        app.action(BorderOff);
         RECT before{}, after{}, canvas{};
         GetWindowRect(hwnd, &before);
         clickButton(borderButton);
@@ -954,10 +1142,6 @@ int wmain(int argc, wchar_t **argv) {
         if (!IsWindow(hwnd) || app.borderless() || !EqualRect(&before, &after) || app.bottom() >= app.H ||
             !(GetWindowLongPtr(hwnd, GWL_STYLE) & WS_CAPTION))
             return 98;
-        auto matchesImage = [&] {
-            return app.borderMode == BorderFollow &&
-                   std::abs(app.W * app.ih() - app.H * app.iw()) <= std::max(app.iw(), app.ih());
-        };
         app.action(BorderFollow);
         if (!matchesImage())
             return 102;
@@ -1093,7 +1277,7 @@ int wmain(int argc, wchar_t **argv) {
         app.action(Prev);
         if (!wait([&] { return !app.loading && app.pic && app.pic != previous && app.files.size() == 2; }) ||
             fs::exists(expected) ||
-            app.files[app.index] != dir / L"2.gif")
+            app.files[app.index].path != dir / L"2.gif")
             return 68;
         app.action(Next);
         if (!wait([&] { return !app.loading && bool(app.pic); }))
@@ -1237,6 +1421,7 @@ int wmain(int argc, wchar_t **argv) {
         std::cout << "Bounded idle cache PASS" << std::endl;
         cpu = cpuUs();
         auto initial = app.index;
+        auto shown = app.displayedIndex;
         auto oldImage = app.pic;
         auto oldBitmap = app.g.bitmap;
         auto starts = app.loader.decodeStarts.load();
@@ -1244,8 +1429,18 @@ int wmain(int argc, wchar_t **argv) {
         for (int i = 0; i < ticks; ++i) {
             SendMessage(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, WORD(-WHEEL_DELTA)), 0);
             settle(20);
+            // The first detent may show the ready preview immediately. Coalesce
+            // the rest of the burst without starting intermediate decodes.
+            if (!i && !app.loading && app.pic && app.index == (initial + 1) % app.files.size() &&
+                app.displayedIndex == app.index && app.loader.decodeStarts == starts) {
+                app.paint();
+                shown = app.displayedIndex;
+                oldImage = app.pic;
+                oldBitmap = app.g.bitmap;
+                continue;
+            }
             if (!app.loading || app.pic != oldImage || app.g.bitmap.Get() != oldBitmap.Get() ||
-                app.displayedIndex != initial || app.loader.decodeStarts != starts)
+                app.displayedIndex != shown || app.loader.decodeStarts != starts)
                 return 84;
         }
         if (!wait([&] { return !app.loading; }) || !app.pic ||
@@ -1275,7 +1470,7 @@ int wmain(int argc, wchar_t **argv) {
     Path folder(argv[1]);
     dropPath(folder);
     if (!wait([&] { return !app.loading; }) || !app.pic || app.files.size() != 5 || app.index != 0 ||
-        app.files.front().filename() != L"1.jpg" || app.files[1].filename() != L"2.webp")
+        app.files.front().path.filename() != L"1.jpg" || app.files[1].path.filename() != L"2.webp")
         return 58;
     app.paint();
     dropPath(folder / L"10.png");
@@ -1287,13 +1482,9 @@ int wmain(int argc, wchar_t **argv) {
     app.open(folder);
     app.open(folder / L"1.jpg");
     std::cout << "File/folder drops and empty directory PASS" << std::endl;
-    try {
-        decode(Path(argv[1]) / L"11.gif", {}, {}, {}, true);
+    auto animation = decode(Path(argv[1]) / L"11.gif", {}, {}, {640, 480}, true);
+    if (animation->frames.size() != 2 || animation->size() > previewBudget)
         return 34;
-    } catch (HRESULT hr) {
-        if (hr != E_ABORT)
-            return 35;
-    }
     if (!wait([&] { return app.pic && app.files.size() == 5; }))
         return 3;
     try {
@@ -1365,7 +1556,7 @@ int wmain(int argc, wchar_t **argv) {
             return 87;
         for (auto name : {L"1.jpg", L"2.webp", L"10.png", L"11.gif"}) {
             if (!wait([&] { return !app.loading && bool(app.pic); }) ||
-                app.files[app.index].filename() != name)
+                app.files[app.index].path.filename() != name)
                 return 4;
             std::wcout << name << L" " << app.pic->width << L"x" << app.pic->height << L" frames "
                        << app.pic->frames.size() << std::endl;
@@ -1383,9 +1574,15 @@ int wmain(int argc, wchar_t **argv) {
         if (!wait([&] { return app.message.find(L"无法") != wstring::npos; }))
             return 7;
         auto error = app.message;
+        if (!wait([&] { return app.loader.hasPreview(app.files.front(), app.previewBounds()); }) ||
+            !app.loader.hasPreview(app.files[3], app.previewBounds()) || app.pic || app.message != error)
+            return 158;
+        auto hits = app.loader.cacheHits.load();
         wheel(-120);
-        if (app.message != error || !wait([&] { return !app.loading; }) || !app.pic || app.index != 0)
+        if (app.message != error || !wait([&] { return !app.loading; }) || !app.pic || app.index != 0 ||
+            !app.message.empty() || app.loader.cacheHits != hits + 1)
             return 88;
+        std::cout << "Failed image retains previous and preloads next PASS" << std::endl;
         for (int i = 0; i < 30; i++) {
             app.action(Prev);
             app.action(Next);

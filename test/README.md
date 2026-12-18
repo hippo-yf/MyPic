@@ -32,6 +32,14 @@
 
 ```powershell
 .\build\Release\ViewerTest.exe --zoom-check test
+.\build\Release\ViewerTest.exe --raw-wheel test
+.\build\Release\ViewerTest.exe --preload-check test
 .\build\Release\ViewerTest.exe test\smoke
 .\build\Release\ViewerTest.exe test\preload
 ```
+
+### 压缩包测试
+
+运行 `python test/archive_check.py`。脚本使用项目图标和截图生成含中文子目录的 ZIP、CBZ、空包、损坏包和重名条目，验证只读浏览、前后翻图、缩放和错误提示。测试进程的临时目录指向一个普通文件，以检查浏览期间是否依赖可写的临时目录。
+
+其他格式可用 `ViewerTest.exe --archive-check 相册.7z` 测试。请准备至少两张静态图片放在排序最前面，以便验证预加载和回看缓存。可用 `ViewerTest.exe --zoom-check 相册.7z` 单独检查缩放。

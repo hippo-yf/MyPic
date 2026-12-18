@@ -56,7 +56,7 @@ struct Graphics {
     ComPtr<ID2D1Bitmap> detail;
     ComPtr<ID2D1SolidColorBrush> brush;
     ComPtr<IDWriteFactory> fonts;
-    ComPtr<IDWriteTextFormat> body, icons;
+    ComPtr<IDWriteTextFormat> body, infoSmall, badge, icons;
     UINT width = 0, height = 0;
     bool gpuRequested = false;
     bool sharedStill = false;
@@ -135,6 +135,12 @@ struct Graphics {
             (*out)->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         };
         font(L"Microsoft YaHei UI", 13, &body);
+        font(L"Microsoft YaHei UI", 12, &infoSmall);
+        font(L"Microsoft YaHei UI", 11, &badge);
+        ComPtr<IDWriteInlineObject> ellipsis;
+        check(fonts->CreateEllipsisTrimmingSign(infoSmall.Get(), &ellipsis));
+        DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+        check(infoSmall->SetTrimming(&trim, ellipsis.Get()));
         font(L"Segoe Fluent Icons", 17, &icons);
     }
     ComPtr<IDXGISurface> surfaceForInit() {

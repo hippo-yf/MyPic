@@ -16,10 +16,15 @@ static size_t checkedSize(UINT w, UINT h) {
 class InputFile {
     Bytes buffer;
     const BYTE *view = nullptr;
+    const Bytes *memory = nullptr;
     size_t length = 0;
 
   public:
-    explicit InputFile(const Path &path) {
+    InputFile(const Path &path, const Bytes *source) : memory(source) {
+        if (memory) {
+            length = memory->size();
+            return;
+        }
         auto root = path.root_path().wstring();
         if (!root.empty() && GetDriveTypeW(root.c_str()) == DRIVE_FIXED) {
             HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
@@ -55,7 +60,7 @@ class InputFile {
         if (view)
             UnmapViewOfFile(view);
     }
-    const BYTE *data() const { return view ? view : buffer.data(); }
+    const BYTE *data() const { return memory ? memory->data() : view ? view : buffer.data(); }
     size_t size() const { return length; }
 };
 static UINT meta(IWICMetadataQueryReader *reader, LPCWSTR key, UINT fallback = 0) {
@@ -107,8 +112,29 @@ Region previewRegion(UINT w, UINT h, SIZE bounds) {
         area.step *= 2;
     return area;
 }
-static Picture webp(const Path &path, std::stop_token cancel, Region region, SIZE bounds, bool prefetch) {
-    InputFile bytes(path);
+static void wicPixels(IWICImagingFactory *, IWICBitmapSource *, Region, Bytes &);
+// Large animations share the same preview budget as still images. Keep a
+// fitted first frame until the user actually navigates to the animation.
+static void animationCover(Image &img, SIZE bounds) {
+    auto area = previewRegion(img.width, img.height, bounds);
+    auto &pixels = img.frames.front().pixels;
+    if (area.cols() != img.width || area.rows() != img.height) {
+        Bytes scaled(checkedSize(area.cols(), area.rows()));
+        ComPtr<IWICImagingFactory> factory;
+        check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)));
+        ComPtr<IWICBitmap> bitmap;
+        check(factory->CreateBitmapFromMemory(img.width, img.height, GUID_WICPixelFormat32bppPBGRA,
+                                              img.width * 4, UINT(pixels.size()), pixels.data(), &bitmap));
+        wicPixels(factory.Get(), bitmap.Get(), area, scaled);
+        pixels.swap(scaled);
+    }
+    img.area = area;
+    img.width = area.cols();
+    img.height = area.rows();
+    img.animationPreview = true;
+}
+static Picture webp(const Path &path, const Bytes *source, std::stop_token cancel, Region region, SIZE bounds, bool prefetch) {
+    InputFile bytes(path, source);
     WebPDecoderConfig cfg{};
     if (!WebPInitDecoderConfig(&cfg) ||
         WebPGetFeatures(bytes.data(), bytes.size(), &cfg.input) != VP8_STATUS_OK)
@@ -140,8 +166,6 @@ static Picture webp(const Path &path, std::stop_token cancel, Region region, SIZ
         img->frames.push_back({std::move(pixels)});
         return img;
     }
-    if (prefetch)
-        throw E_ABORT;
     WebPData data{bytes.data(), bytes.size()};
     WebPAnimDecoderOptions options{};
     WebPAnimDecoderOptionsInit(&options);
@@ -154,6 +178,8 @@ static Picture webp(const Path &path, std::stop_token cancel, Region region, SIZ
         throw E_FAIL;
     auto img = std::make_shared<Image>();
     size_t size = checkedSize(img->width = info.canvas_width, img->height = info.canvas_height);
+    if (!info.frame_count || info.frame_count > 10000 || info.frame_count > budget / size)
+        throw E_OUTOFMEMORY;
     int last = 0;
     while (WebPAnimDecoderHasMoreFrames(decoder.get())) {
         if (cancel.stop_requested())
@@ -165,6 +191,10 @@ static Picture webp(const Path &path, std::stop_token cancel, Region region, SIZ
         if (!WebPAnimDecoderGetNext(decoder.get(), &p, &time))
             throw E_FAIL;
         img->frames.push_back({Bytes(p, p + size), UINT(std::max(10, time - last))});
+        if (prefetch && info.frame_count > previewBudget / size) {
+            animationCover(*img, bounds);
+            break;
+        }
         last = time;
     }
     if (img->frames.empty())
@@ -230,8 +260,8 @@ static void photoInfo(Image &img, IWICMetadataQueryReader *tags, bool jpeg) {
         out.push_back(lens);
 }
 
-static bool jpegPixels(const Path &path, UINT w, UINT h, Region area, Bytes &pixels, std::stop_token cancel) {
-    InputFile bytes(path);
+static bool jpegPixels(const Path &path, const Bytes *source, UINT w, UINT h, Region area, Bytes &pixels, std::stop_token cancel) {
+    InputFile bytes(path, source);
     if (cancel.stop_requested())
         throw E_ABORT;
     std::unique_ptr<void, decltype(&tj3Destroy)> tj(tj3Init(TJINIT_DECOMPRESS), tj3Destroy);
@@ -273,9 +303,9 @@ static void wicPixels(IWICImagingFactory *factory, IWICBitmapSource *frame, Regi
 
 // A RAW file can contain a small thumbnail, a camera-rendered JPEG and
 // lossless JPEG sensor data. Only consider ordinary 8-bit display images.
-static Picture embeddedJpeg(const Path &path, std::stop_token cancel, Region region, SIZE bounds,
+static Picture embeddedJpeg(const Path &path, const Bytes *source, std::stop_token cancel, Region region, SIZE bounds,
                             UINT orientation) {
-    InputFile file(path);
+    InputFile file(path, source);
     size_t best = 0;
     uint64_t largest = 0;
     unsigned probes = 0;
@@ -331,15 +361,22 @@ static Picture embeddedJpeg(const Path &path, std::stop_token cancel, Region reg
     return img;
 }
 
-static Picture decodeImage(const Path &path, std::stop_token cancel, Region region, SIZE bounds,
+static Picture decodeImage(const Path &path, Bytes *source, std::stop_token cancel, Region region, SIZE bounds,
                            bool prefetch, bool raw, UINT &rawOrientation) {
     if (same(path.extension(), L".webp"))
-        return webp(path, cancel, region, bounds, prefetch);
+        return webp(path, source, cancel, region, bounds, prefetch);
     ComPtr<IWICImagingFactory> factory;
     check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)));
     ComPtr<IWICBitmapDecoder> decoder;
-    check(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
-                                             WICDecodeMetadataCacheOnDemand, &decoder));
+    if (source) {
+        ComPtr<IWICStream> stream;
+        check(factory->CreateStream(&stream));
+        check(stream->InitializeFromMemory(source->data(), DWORD(source->size())));
+        check(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder));
+    } else {
+        check(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                 WICDecodeMetadataCacheOnDemand, &decoder));
+    }
     GUID format{};
     check(decoder->GetContainerFormat(&format));
     bool gif = format == GUID_ContainerFormatGif;
@@ -352,8 +389,6 @@ static Picture decodeImage(const Path &path, std::stop_token cancel, Region regi
         img->width = meta(header.Get(), L"/logscrdesc/Width");
         img->height = meta(header.Get(), L"/logscrdesc/Height");
         check(decoder->GetFrameCount(&count));
-        if (prefetch)
-            throw E_ABORT;
         auto size = checkedSize(img->width, img->height);
         if (!count || count > 10000 || count > budget / size)
             throw E_OUTOFMEMORY;
@@ -395,7 +430,7 @@ static Picture decodeImage(const Path &path, std::stop_token cancel, Region regi
         Bytes pixels(bytes);
         // A camera preview may have a different crop or lens correction even at
         // the same aspect ratio. Scale and crop the same frame at every zoom level.
-        if (area.previewW || format != GUID_ContainerFormatJpeg || !jpegPixels(path, w, h, area, pixels, cancel)) {
+        if (area.previewW || format != GUID_ContainerFormatJpeg || !jpegPixels(path, source, w, h, area, pixels, cancel)) {
             if (cancel.stop_requested())
                 throw E_ABORT;
             wicPixels(factory.Get(), frame.Get(), area, pixels);
@@ -416,12 +451,16 @@ static Picture decodeImage(const Path &path, std::stop_token cancel, Region regi
             previous = canvas;
         for (UINT row = 0; row < h; row++) {
             BYTE *dest = canvas.data() + ((row + y) * img->width + x) * 4;
-            BYTE *source = pixels.data() + row * w * 4;
+            BYTE *line = pixels.data() + row * w * 4;
             for (UINT k = 0; k < w * 4; k += 4)
-                if (source[k + 3])
-                    memcpy(dest + k, source + k, 4);
+                if (line[k + 3])
+                    memcpy(dest + k, line + k, 4);
         }
         img->frames.push_back({canvas, delay < 20 ? 100 : delay});
+        if (prefetch && count > previewBudget / canvas.size()) {
+            animationCover(*img, bounds);
+            break;
+        }
         if (disposal == 3)
             canvas.swap(previous);
         if (disposal == 2)
@@ -431,28 +470,29 @@ static Picture decodeImage(const Path &path, std::stop_token cancel, Region regi
     return img;
 }
 
-Picture decode(const Path &path, std::stop_token cancel, Region region, SIZE bounds, bool prefetch) {
+Picture decode(const ImageFile &file, std::stop_token cancel, Region region, SIZE bounds, bool prefetch) {
+    const Path &path = file.path;
+    auto source = file.archive ? archiveData(file, cancel, prefetch) : nullptr;
     bool raw = cameraRaw(path);
-    bool embedded = false;
     UINT orientation = 1;
     Picture img;
     try {
-        img = decodeImage(path, cancel, region, bounds, prefetch, raw, orientation);
+        img = decodeImage(path, source.get(), cancel, region, bounds, prefetch, raw, orientation);
+        if (raw)
+            img->rawSource = Image::RawSource::Decoded;
     } catch (HRESULT hr) {
         if (!raw || hr == E_ABORT || hr == E_OUTOFMEMORY || cancel.stop_requested())
             throw;
-        img = embeddedJpeg(path, cancel, region, bounds, orientation);
-        embedded = true;
+        img = embeddedJpeg(path, source.get(), cancel, region, bounds, orientation);
+        img->rawSource = Image::RawSource::EmbeddedPreview;
     }
     if (!region.w) {
         auto ext = path.extension().wstring();
         if (!ext.empty())
             ext.erase(0, 1);
         CharUpperBuffW(ext.data(), DWORD(ext.size()));
-        if (embedded)
-            ext += L"  内嵌 JPEG 预览";
         std::error_code ec;
-        auto bytes = fs::file_size(path, ec);
+        auto bytes = source ? source->size() : fs::file_size(path, ec);
         if (!ec)
             ext += L"  " +
                    (bytes >= 1048576 ? number(bytes / 1048576.) + L" MiB" : number(bytes / 1024.) + L" KiB");

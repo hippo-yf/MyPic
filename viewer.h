@@ -61,6 +61,9 @@ struct Region {
 inline constexpr size_t previewBudget = 32ull << 20;
 Region previewRegion(UINT width, UINT height, SIZE bounds);
 struct Image {
+    enum class RawSource { None, Decoded, EmbeddedPreview };
+    RawSource rawSource = RawSource::None;
+    bool animationPreview = false;
     // Pixels stay in file order. Only the display axes change for EXIF 5..8.
     UINT orientation = 1;
     UINT width = 0, height = 0;
@@ -82,9 +85,28 @@ struct Image {
     size_t size() const { return size_t(width) * height * 4 * frames.size(); }
 };
 using Picture = std::shared_ptr<Image>;
-Picture decode(const Path &, std::stop_token, Region = {}, SIZE = {}, bool prefetch = false);
-using List = std::vector<Path>;
+struct Archive;
+struct ImageFile {
+    Path path; // Member name for archives. Never use it as a filesystem path.
+    std::shared_ptr<Archive> archive;
+    UINT entry = 0;
+    ImageFile() = default;
+    ImageFile(Path p, std::shared_ptr<Archive> a = {}, UINT i = 0)
+        : path(std::move(p)), archive(std::move(a)), entry(i) {}
+    ImageFile(LPCWSTR p) : path(p) {}
+    const Path &diskPath() const;
+};
+using List = std::vector<ImageFile>;
+inline constexpr LPCWSTR archiveExtensions[] = {L".zip", L".cbz", L".7z", L".cb7", L".rar", L".cbr"};
+bool isArchive(const Path &);
+bool supported(const Path &);
+List archiveImages(const Path &, std::stop_token);
+std::shared_ptr<Bytes> archiveData(const ImageFile &, std::stop_token, bool prefetch);
+Picture decode(const ImageFile &, std::stop_token, Region = {}, SIZE = {}, bool prefetch = false);
 List browse(const Path &, std::stop_token);
 List folderImages(const Path &, std::stop_token);
 constexpr UINT loaded = WM_APP + 1, listed = WM_APP + 2, detailed = WM_APP + 3;
 inline bool same(const Path &a, const Path &b) { return !_wcsicmp(a.c_str(), b.c_str()); }
+inline bool sameFile(const ImageFile &a, const ImageFile &b) {
+    return a.archive == b.archive && a.entry == b.entry && same(a.path, b.path);
+}

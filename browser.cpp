@@ -3,7 +3,7 @@
 #include <shlobj.h>
 #include <shlwapi.h>
 
-static bool supported(const Path &p) {
+bool supported(const Path &p) {
     auto ext = p.extension();
     for (auto e : imageExtensions)
         if (same(ext, e))
@@ -93,6 +93,6 @@ List folderImages(const Path &folder, std::stop_token stop) {
     if (stop.stop_requested())
         return {};
     std::sort(files.begin(), files.end(),
-              [](auto &a, auto &b) { return StrCmpLogicalW(a.c_str(), b.c_str()) < 0; });
+              [](auto &a, auto &b) { return StrCmpLogicalW(a.path.c_str(), b.path.c_str()) < 0; });
     return files;
 }

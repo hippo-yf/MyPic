@@ -100,13 +100,14 @@ struct App {
     Loader loader;
     bool preload = true;
     List files;
+    bool browsingArchive = false;
     size_t index = 0;
     static constexpr size_t removedFrame = SIZE_MAX;
     size_t displayedIndex = 0;
     Picture pic;
     UINT frame = 0;
     bool paused = false, full = false, drag = false, fit = true;
-    Action borderMode = BorderOff, lastBorderMode = BorderFixed;
+    Action borderMode = BorderOff, lastBorderMode = BorderFollow;
     LONG followLength = 0;
     SIZE beforeFollow{};
     bool borderless() const { return borderMode != BorderOff; }
@@ -123,7 +124,8 @@ struct App {
     int wheelRemainder = 0;
     UINT wheelStep = 25;
     static constexpr UINT wheelQuietMs = 65;
-    int wheelDirection = 0;
+    int wheelDirection = 0, browseDirection = 1;
+    ULONGLONG lastWheelStep = 0;
     ULONGLONG wheelDue = 0;
     bool wheelBurst = false;
     bool showBoundary = false;
@@ -231,6 +233,8 @@ struct App {
     Region visible() const {
         if (!pic || !pic->area.w || bottom() <= 0)
             return {};
+        if (pic->animationPreview)
+            return {0, 0, pic->sourceWidth(), pic->sourceHeight(), 1};
         if (fit) {
             auto fitted = pic->fittedRegion(previewBounds(), turns % 2 != 0);
             return fitted == pic->area ? Region{} : fitted;
@@ -374,48 +378,109 @@ struct App {
         RestoreDC(dc, state);
     }
     struct InfoLayout {
-        float available = -1, first = 0, width = 0;
+        static constexpr float badgeSpace = 46, gap = 20;
+        float available = -1, basicWidth = 0, extraWidth = 0, secondWidth = 0;
         Action mode = InfoOff;
-        wstring basic, extra;
+        bool compactText = false;
+        wstring badge, basic, extra, second;
+        float firstWidth() const {
+            return (badge.empty() ? 0 : badgeSpace) + basicWidth + (extra.empty() ? 0 : gap + extraWidth);
+        }
     } infoLayout;
     void measureInfo(float w) {
-        infoLayout = {};
-        infoLayout.available = w;
-        infoLayout.mode = infoMode;
-        // Measure whole fields so narrowing the window never leaves half a value.
-        auto &basic = infoLayout.basic;
-        basic = pic->metadata.empty() ? L"" : pic->metadata.front();
-        basic +=
-            L"     " + std::to_wstring(pic->displayWidth()) + L" × " + std::to_wstring(pic->displayHeight());
-        auto measure = [&](const wstring &s) {
-            ComPtr<IDWriteTextLayout> layout;
-            if (FAILED(g.fonts->CreateTextLayout(s.data(), UINT(s.size()), g.body.Get(), 4096, 30, &layout)))
+        auto &row = infoLayout;
+        row = {};
+        row.available = w;
+        row.mode = infoMode;
+        if (pic->rawSource == Image::RawSource::Decoded)
+            row.badge = L"RAW";
+        else if (pic->rawSource == Image::RawSource::EmbeddedPreview)
+            row.badge = L"预览";
+        row.basic = pic->metadata.empty() ? L"" : pic->metadata.front();
+        wstring dimensions = std::to_wstring(pic->displayWidth()) + L" × " + std::to_wstring(pic->displayHeight());
+        row.basic += L"     " + dimensions;
+        const float limit = std::max(0.f, w - 24);
+        auto measure = [&](const wstring &text) {
+            if (text.empty())
                 return 0.f;
-            DWRITE_TEXT_METRICS m{};
-            layout->GetMetrics(&m);
-            return std::ceil(m.width) + 2;
+            ComPtr<IDWriteTextLayout> layout;
+            auto font = row.compactText ? g.infoSmall.Get() : g.body.Get();
+            check(g.fonts->CreateTextLayout(text.data(), UINT(text.size()), font, 1000000, 24, &layout));
+            DWRITE_TEXT_METRICS metrics{};
+            check(layout->GetMetrics(&metrics));
+            return std::ceil(metrics.width) + 2;
         };
-        float first = infoLayout.first = measure(basic);
-        auto &extra = infoLayout.extra;
-        if (infoMode == InfoAll)
-            for (size_t n = 1; n < pic->metadata.size(); ++n) {
-                auto next = extra + (extra.empty() ? L"" : L"    ·    ") + pic->metadata[n];
-                auto length = measure(next);
-                if (first + length + 56 <= w) {
-                    extra = std::move(next);
-                    infoLayout.width = length + 28;
-                }
+        auto fields = [&](size_t start, size_t end) {
+            wstring result;
+            for (size_t i = start; i < end; ++i) {
+                if (!result.empty())
+                    result += L"   ·   ";
+                result += pic->metadata[i];
             }
+            return result;
+        };
+        auto count = infoMode == InfoAll ? pic->metadata.size() : size_t(0);
+        row.extra = fields(1, count);
+        row.basicWidth = measure(row.basic);
+        row.extraWidth = measure(row.extra);
+        if (row.firstWidth() <= limit)
+            return;
+
+        // Keep the badge and primary fields together. Wrap at field boundaries
+        // and let DirectWrite trim only the right edge of the last line.
+        row.compactText = true;
+        row.basicWidth = measure(row.basic);
+        row.extraWidth = measure(row.extra);
+        if (row.firstWidth() <= limit)
+            return;
+        row.second = std::move(row.extra);
+        row.extra.clear();
+        row.extraWidth = 0;
+        if (row.firstWidth() > limit) {
+            row.basic = pic->metadata.empty() ? L"" : pic->metadata.front();
+            row.basicWidth = std::min(measure(row.basic), std::max(0.f, limit - (row.badge.empty() ? 0 : row.badgeSpace)));
+            row.second = dimensions + (row.second.empty() ? L"" : L"   ·   " + row.second);
+        } else if (measure(row.second) > limit) {
+            float remaining = limit - row.firstWidth() - row.gap;
+            for (size_t i = 2; i < count; ++i) {
+                auto prefix = fields(1, i);
+                auto width = measure(prefix);
+                if (width > remaining)
+                    break;
+                row.extra = std::move(prefix);
+                row.extraWidth = width;
+                row.second = fields(i, count);
+                if (measure(row.second) <= limit)
+                    break;
+            }
+        }
+        row.secondWidth = std::min(measure(row.second), limit);
     }
     void info(float w, float b) {
         if (infoLayout.available != w || infoLayout.mode != infoMode)
             measureInfo(w);
-        const auto &[available, first, width, mode, basic, extra] = infoLayout;
-        float x = (w - first - width) / 2;
-        g.label(basic, RectF(x, b + 3, x + first, b + 33), colors.accent, g.body.Get());
-        if (width) {
-            g.rect(RectF(x + first + 13, b + 12, x + first + 14, b + 24), colors.hover);
-            g.label(extra, RectF(x + first + 28, b + 3, w - x, b + 33), colors.secondary, g.body.Get());
+        const auto &row = infoLayout;
+        float x = (w - row.firstWidth()) / 2;
+        float y = b + (row.second.empty() ? 18 : 10);
+        auto font = row.compactText ? g.infoSmall.Get() : g.body.Get();
+        if (!row.badge.empty()) {
+            auto box = RectF(x + .5f, y - 7.5f, x + 37.5f, y + 7.5f);
+            g.brush->SetColor(ColorF(colors.accent));
+            g.dc->DrawRoundedRectangle(RoundedRect(box, 4, 4), g.brush.Get(), 1);
+            g.label(row.badge, RectF(x, y - 9, x + 38, y + 9), colors.accent, g.badge.Get());
+            x += row.badgeSpace;
+        }
+        g.label(row.basic, RectF(x, y - 10, x + row.basicWidth, y + 10), colors.accent, font);
+        if (!row.extra.empty()) {
+            x += row.basicWidth;
+            g.rect(RectF(x + 9, y - 6, x + 10, y + 6), colors.hover);
+            x += row.gap;
+            g.label(row.extra, RectF(x, y - 10, x + row.extraWidth, y + 10), colors.secondary, font);
+        }
+        if (!row.second.empty()) {
+            float left = (w - row.secondWidth) / 2;
+            g.label(row.second, RectF(left, b + 19, left + row.secondWidth, b + 39), colors.secondary,
+                    g.infoSmall.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
         }
     }
     float iw() const { return float(turns % 2 ? pic->displayHeight() : pic->displayWidth()); }
@@ -458,10 +523,13 @@ struct App {
         redraw();
     }
     void title() {
-        wstring name = files.empty()
-                           ? L""
-                           : files[index].filename().wstring() + L"   ·   " + std::to_wstring(index + 1) +
-                                 L" / " + std::to_wstring(files.size()) + L"     —     ";
+        wstring name;
+        if (!files.empty()) {
+            const auto &file = files[index];
+            name = file.archive ? file.diskPath().filename().wstring() + L"  /  " + file.path.wstring()
+                                : file.path.filename().wstring();
+            name += L"   ·   " + std::to_wstring(index + 1) + L" / " + std::to_wstring(files.size()) + L"     —     ";
+        }
         SetWindowText(win, (name + L"MyPic").c_str());
     }
     size_t wrapped(int delta) const {
@@ -488,6 +556,10 @@ struct App {
         mx = my = 1;
     }
     void request(int direction = 0, bool wheel = false, bool multi = false) {
+        auto now = GetTickCount64();
+        bool rapid = wheel && direction == browseDirection && lastWheelStep && now - lastWheelStep < wheelQuietMs;
+        lastWheelStep = wheel ? now : 0;
+        browseDirection = direction < 0 ? -1 : 1;
         bool burst = direction && (loading || multi);
         bool holding = !files.empty() && (direction || displayedIndex == removedFrame) &&
                        (pic || !message.empty());
@@ -527,6 +599,11 @@ struct App {
         } else if (hadNotice) {
             redraw();
         }
+        if (direction && !rapid && preload && index != displayedIndex &&
+            loader.usePreview(win, files[index], previewBounds())) {
+            SetTimer(win, 3, 500, nullptr);
+            return;
+        }
         if (wheel) {
             loader.clear();
             wheelDirection = direction;
@@ -553,8 +630,11 @@ struct App {
     }
     void preloadNext() {
         KillTimer(win, 6);
-        if (preload && !loading && pic && files.size() > 1 && !IsIconic(win) && W && H)
-            loader.prefetch(files[wrapped(1)], previewBounds());
+        // A failed decode still has a position in the list and a valid neighbour.
+        if (preload && !loading && files.size() > 1 && !IsIconic(win) && W && H) {
+            // Keep the last view and prepare the next one in the browsing direction.
+            loader.prefetch(files[wrapped(browseDirection)], previewBounds());
+        }
     }
     void loadTarget(int direction, bool burst, bool wheel) {
         if (direction && pic && index == displayedIndex) {
@@ -573,6 +653,8 @@ struct App {
         loader.request(win, files[index], {}, previewBounds(), burst && !wheel);
     }
     void open(Path path) {
+        loader.clear(true);
+        detailLoader.clear(true);
         loader.trim();
         wheelRemainder = 0;
         displayedIndex = 0;
@@ -581,7 +663,8 @@ struct App {
         if (!ec)
             path = absolute.lexically_normal();
         bool folder = fs::is_directory(path, ec);
-        if (folder)
+        browsingArchive = !folder && isArchive(path);
+        if (folder || browsingArchive)
             files.clear();
         else
             files = {path};
@@ -593,12 +676,13 @@ struct App {
             return task.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
         });
         scans.push_back(std::async(std::launch::async,
-                                   [this, path, folder, id = ++generation, token = scanStop.get_token()] {
+                                   [this, path, folder, archive = browsingArchive, id = ++generation, token = scanStop.get_token()] {
                                        Apartment com;
                                        List result;
                                        bool error = false;
                                        try {
-                                           result = folder ? folderImages(path, token) : browse(path, token);
+                                           result = archive ? archiveImages(path, token)
+                                                    : folder ? folderImages(path, token) : browse(path, token);
                                        } catch (...) {
                                            error = true;
                                        }
@@ -637,13 +721,15 @@ struct App {
         dlg.lpstrFile = path;
         dlg.nMaxFile = 32768;
         static const auto filter = [] {
-            wstring s = L"图片文件";
+            wstring s = L"图片和压缩包";
             s.push_back(0);
             for (auto ext : imageExtensions) {
                 s += L"*";
                 s += ext;
                 s += L";";
             }
+            for (auto ext : archiveExtensions)
+                s += wstring(L"*") + ext + L";";
             s.back() = 0;
             s += L"所有文件";
             s.push_back(0);
@@ -829,9 +915,9 @@ struct App {
             m.add(rotate, Mirror, L"水平翻转", L"", L"X");
             m.add(rotate, Vertical, L"垂直翻转", L"", L"Y");
             m.separator();
-            m.add(root, Copy, L"复制文件路径", L"\uE8C8", L"Ctrl+C");
+            m.add(root, Copy, browsingArchive ? L"复制压缩包路径" : L"复制文件路径", L"\uE8C8", L"Ctrl+C");
             m.add(root, Locate, L"在资源管理器中显示", L"\uE838", L"Ctrl+E");
-            m.add(root, Properties, L"文件属性", L"\uE946", L"Alt+Enter");
+            m.add(root, Properties, browsingArchive ? L"压缩包属性" : L"文件属性", L"\uE946", L"Alt+Enter");
             m.add(root, Refresh, L"重新加载", L"\uE72C", L"F5");
         }
         m.separator();
@@ -896,9 +982,9 @@ struct App {
     bool (*confirmDelete)(HWND, const Path &) = nullptr;
     void (*reportDeleteFailure)(HWND) = nullptr;
     void deleteCurrent() {
-        if (!pic || loading || deleting || files.empty())
+        if (!pic || loading || deleting || files.empty() || browsingArchive)
             return;
-        const auto path = files[index];
+        const auto path = files[index].path;
         deleting = true;
         std::error_code ec;
         auto stamp = fs::last_write_time(path, ec);
@@ -909,7 +995,7 @@ struct App {
             return;
         }
         bool unchanged = !ec && fs::last_write_time(path, ec) == stamp && !ec;
-        if (!unchanged || files.empty() || !same(files[index], path) || !recycleFile(win, path)) {
+        if (!unchanged || files.empty() || !same(files[index].path, path) || !recycleFile(win, path)) {
             if (reportDeleteFailure)
                 reportDeleteFailure(win);
             else
@@ -939,9 +1025,11 @@ struct App {
             preload = !preload;
             if (!preferences.empty())
                 WritePrivateProfileStringW(L"View", L"Preload", preload ? L"1" : L"0", preferences.c_str());
-            if (preload)
+            if (preload) {
+                lastWheelStep = 0;
+                browseDirection = 1;
                 preloadNext();
-            else
+            } else
                 loader.trim();
             return;
         }
@@ -998,7 +1086,7 @@ struct App {
             return navigate(a == Prev ? -1 : 1);
         if (loading && pic && displayedIndex == removedFrame)
             return;
-        auto path = files[loading && pic ? displayedIndex : index];
+        auto path = files[loading && pic ? displayedIndex : index].diskPath();
         switch (a) {
         case Refresh:
             open(path);
@@ -1100,6 +1188,8 @@ struct App {
         if (!imageOnly())
             for (int i = 0; i < buttonCount; i++) {
                 auto r = button(i);
+                if (browsingArchive && buttons[i].action == Recycle)
+                    continue;
                 if (x >= r.left * dpi && x < r.right * dpi && y >= r.top * dpi && y < r.bottom * dpi)
                     return i;
             }
@@ -1122,7 +1212,8 @@ struct App {
             Action cmd = buttons[i].action;
             bool selected = cmd == PinWindow ? topmost
                                              : pic && ((cmd == Fit && fit) || (cmd == Actual && !fit && z == 1));
-            bool muted = !pic && cmd != Full && cmd != PinWindow && cmd != More;
+            bool muted = (browsingArchive && cmd == Recycle) ||
+                         (!pic && cmd != Full && cmd != PinWindow && cmd != More);
             if (selected || hover == i)
                 g.rect(RectF(r.left + 1, r.top, r.right - 1, r.bottom),
                        selected ? colors.accent : colors.hover, 11);
@@ -1315,7 +1406,9 @@ struct App {
                 if (found.empty()) {
                     KillTimer(win, 3);
                     loading = false;
-                    message = lp ? L"无法读取此文件夹" : L"此文件夹中没有支持的图片";
+                    message = browsingArchive
+                                  ? (lp ? L"无法读取压缩包，请检查文件、加密状态或 7z.dll" : L"压缩包中没有支持的图片")
+                                  : (lp ? L"无法读取此文件夹" : L"此文件夹中没有支持的图片");
                     redraw();
                 } else {
                     files = std::move(found);
@@ -1324,11 +1417,11 @@ struct App {
                 }
             } else {
                 auto it = std::find_if(found.begin(), found.end(),
-                                       [&](auto &path) { return same(path, files[index]); });
+                                       [&](auto &path) { return sameFile(path, files[index]); });
                 if (it != found.end()) {
                     index = it - found.begin();
                     files = std::move(found);
-                    if (pic)
+                    if (!loading)
                         displayedIndex = index;
                     preloadNext();
                     title();
@@ -1353,7 +1446,8 @@ struct App {
                 KillTimer(win, 3);
                 message = pic                   ? L""
                           : hr == E_OUTOFMEMORY ? L"图片或动画超出解码内存限制"
-                          : cameraRaw(files[index]) ? L"无法读取 RAW，请检查文件或安装 RAW 图像扩展"
+                          : browsingArchive && hr == E_ACCESSDENIED ? L"暂不支持加密图片"
+                          : cameraRaw(files[index].path) ? L"无法读取 RAW，请检查文件或安装 RAW 图像扩展"
                                                 : L"无法打开图片，请检查文件或系统解码器";
                 followPicture();
                 adapt();
@@ -1366,10 +1460,25 @@ struct App {
         case detailed: {
             HRESULT hr;
             Picture result;
-            if (detailLoader.take(UINT(wp), result, hr) && result && result->area == wanted) {
+            if (!detailLoader.take(UINT(wp), result, hr))
+                return 0;
+            if (pic && pic->animationPreview) {
+                if (result && !result->area.w) {
+                    result->metadata = pic->metadata;
+                    pic = std::move(result);
+                    g.bitmap.Reset();
+                    schedule({});
+                    timer();
+                } else {
+                    pic->animationPreview = false;
+                    message = L"动画加载失败，仅显示首帧";
+                }
+                redraw();
+            } else if (result && result->area == wanted) {
                 if (fit && pic && result->area == pic->fittedRegion(previewBounds(), turns % 2 != 0)) {
                     // Replace the old preview after resizing, without keeping a second full view.
                     result->metadata = pic->metadata;
+                    infoLayout = {};
                     pic = std::move(result);
                     g.bitmap.Reset();
                     schedule({});
@@ -1506,7 +1615,7 @@ struct App {
             }
             if (!g.dc)
                 timer();
-            if (preload && pic && !loading)
+            if (preload && !loading && files.size() > 1)
                 SetTimer(win, 6, 180, nullptr);
             adapt();
             redraw();

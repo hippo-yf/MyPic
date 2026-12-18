@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 project(MyPic VERSION 1.0.3 LANGUAGES CXX RC)
-add_executable(ViewerApp WIN32 main.cpp imaging.cpp browser.cpp viewer.rc)
+add_executable(ViewerApp WIN32 main.cpp imaging.cpp browser.cpp archive.cpp viewer.rc)
 set_target_properties(ViewerApp PROPERTIES OUTPUT_NAME MyPic MSVC_RUNTIME_LIBRARY MultiThreaded)
 set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT ViewerApp)
 target_compile_features(ViewerApp PRIVATE cxx_std_20)
@@ -22,7 +22,11 @@ add_custom_command(TARGET ViewerApp POST_BUILD COMMAND ${publish} VERBATIM)
 add_custom_target(MyPic ALL COMMAND ${publish} DEPENDS ViewerApp VERBATIM)
 
 
-add_executable(ViewerTest EXCLUDE_FROM_ALL smoke.cpp imaging.cpp browser.cpp viewer.rc)
+add_executable(ViewerTest EXCLUDE_FROM_ALL smoke.cpp imaging.cpp browser.cpp archive.cpp viewer.rc)
+foreach(target ViewerApp ViewerTest)
+  add_custom_command(TARGET ${target} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${CMAKE_CURRENT_SOURCE_DIR}/deps/7zip/7z.dll" "$<TARGET_FILE_DIR:${target}>/7z.dll" VERBATIM)
+endforeach()
 foreach(prop COMPILE_FEATURES COMPILE_DEFINITIONS COMPILE_OPTIONS INCLUDE_DIRECTORIES LINK_DIRECTORIES LINK_LIBRARIES MSVC_RUNTIME_LIBRARY)
   get_target_property(value ViewerApp ${prop})
   set_property(TARGET ViewerTest PROPERTY ${prop} "${value}")
