@@ -59,9 +59,19 @@ enum Action {
     InfoOff,
     WheelFirst,
     WheelLast = WheelFirst + int(std::size(wheelSteps)) - 1,
+    SlideCurrent,
+    SlideBeginning,
+    SlidePause,
+    SlideStop,
+    SlideLoop,
+    SlideEffectFirst,
+    SlideEffectLast = SlideEffectFirst + int(std::size(slideEffects)) - 1,
+    SlideTimeFirst,
+    SlideTimeLast = SlideTimeFirst + int(std::size(slideSeconds)) - 1,
     ThemeFirst = 100,
     ThemeLast = ThemeFirst + int(std::size(themes)) - 1
 };
+static_assert(SlideTimeLast < ThemeFirst);
 struct Button {
     Action action;
     LPCWSTR icon;
@@ -115,6 +125,7 @@ struct App {
     Picture pic;
     UINT frame = 0;
     bool paused = false, full = false, drag = false, fit = true;
+    Slideshow slides;
     Action borderMode = BorderOff, lastBorderMode = BorderFollow;
     LONG followLength = 0;
     SIZE beforeFollow{};
@@ -139,6 +150,7 @@ struct App {
     bool showBoundary = false;
     ULONGLONG boundaryUntil = 0;
     wstring detailNotice;
+    bool slideNotice = false;
     Path preferences;
     UINT themeIndex = 0;
     Palette colors = themes[0];
@@ -544,7 +556,121 @@ struct App {
                                 : file.path.filename().wstring();
             name += L"   ·   " + std::to_wstring(index + 1) + L" / " + std::to_wstring(files.size()) + L"     —     ";
         }
+        if (slides.active)
+            name += slides.paused ? L"放映已暂停 · " : L"放映中 · ";
         SetWindowText(win, (name + L"MyPic").c_str());
+    }
+    void slideHint(LPCWSTR text, LPCWSTR compact = nullptr) {
+        slideNotice = true;
+        detailNotice = compact && W < 250 * dpi ? compact : text;
+        boundaryUntil = GetTickCount64() + 1400;
+        SetTimer(win, 4, 1400, nullptr);
+        redraw();
+    }
+    void endTransition() {
+        if (g.outgoing.image) {
+            g.outgoing = {};
+            KillTimer(win, Slideshow::animationTimer);
+            redraw();
+        }
+    }
+    void disarmSlides() {
+        if (slides.due)
+            KillTimer(win, Slideshow::advanceTimer);
+        slides.due = 0;
+    }
+    void armSlides() {
+        disarmSlides();
+        if (!slides.active || slides.paused || loading || files.size() < 2 || trackingMenu ||
+            !W || !H || IsIconic(win) || !IsWindowEnabled(win))
+            return;
+        UINT ms = slides.seconds * 1000;
+        slides.due = GetTickCount64() + ms;
+        SetTimer(win, Slideshow::advanceTimer, ms, nullptr);
+    }
+    void stopSlides(bool announce = true) {
+        if (!slides.active)
+            return;
+        slides.active = slides.paused = false;
+        disarmSlides();
+        endTransition();
+        if (announce) {
+            cancelAdvance();
+            title();
+            slideHint(L"放映结束");
+        }
+        slides.advancing = false;
+    }
+    void cancelAdvance() {
+        // Esc or pause during a slow decode must keep the visible picture.
+        if (slides.advancing && loading && displayedIndex < files.size()) {
+            index = displayedIndex;
+            request(1);
+        }
+    }
+    void slideAction(Action a) {
+        if (a == SlideStop)
+            return stopSlides();
+        if (a == SlidePause) {
+            if (!slides.active)
+                return;
+            slides.paused = !slides.paused;
+            if (slides.paused) {
+                cancelAdvance();
+                endTransition();
+            }
+            armSlides();
+            title();
+            return slides.paused ? slideHint(L"已暂停  ·  空格继续", L"已暂停") : slideHint(L"继续放映");
+        }
+        if (a == SlideCurrent || a == SlideBeginning) {
+            if (files.size() < 2) {
+                if (!files.empty())
+                    slideHint(L"至少需要两张图片才能放映", L"图片不足");
+                return;
+            }
+            endTransition();
+            slides.active = true;
+            slides.paused = false;
+            browseDirection = 1;
+            if (a == SlideBeginning && index != 0) {
+                index = 0;
+                request(1);
+            } else {
+                armSlides();
+                preloadNext();
+            }
+            title();
+            return slideHint(L"开始放映  ·  空格暂停  ·  Esc 结束", L"开始放映");
+        }
+        if (a == SlideLoop)
+            slides.loop = !slides.loop;
+        else if (a >= SlideEffectFirst && a <= SlideEffectLast) {
+            endTransition();
+            slides.effect = SlideEffect(a - SlideEffectFirst);
+        } else if (a >= SlideTimeFirst && a <= SlideTimeLast) {
+            slides.seconds = slideSeconds[a - SlideTimeFirst];
+            armSlides();
+        }
+        slides.save(preferences);
+    }
+    void advanceSlide() {
+        if (!slides.due)
+            return;
+        auto now = GetTickCount64();
+        if (now < slides.due) {
+            SetTimer(win, Slideshow::advanceTimer, UINT(slides.due - now), nullptr);
+            return;
+        }
+        disarmSlides();
+        if (!slides.active || slides.paused || loading || IsIconic(win))
+            return;
+        if (trackingMenu || !IsWindowEnabled(win) || GetCapture() == win)
+            return armSlides();
+        if (files.size() < 2 || (!slides.loop && index + 1 == files.size()))
+            return stopSlides();
+        navigate(1);
+        slides.advancing = true;
     }
     size_t wrapped(int delta) const {
         const auto count = static_cast<long long>(files.size());
@@ -572,6 +698,9 @@ struct App {
         mx = my = 1;
     }
     void request(int direction = 0, bool wheel = false, bool multi = false) {
+        disarmSlides();
+        endTransition();
+        slides.advancing = false;
         reloadingRaw = false;
         auto now = GetTickCount64();
         bool rapid = wheel && direction == browseDirection && lastWheelStep && now - lastWheelStep < wheelQuietMs;
@@ -585,7 +714,8 @@ struct App {
         KillTimer(win, 4);
         boundaryUntil = 0;
         detailNotice.clear();
-        showBoundary = direction && files.size() > 1 && (index == 0 || index + 1 == files.size());
+        slideNotice = false;
+        showBoundary = !slides.active && direction && files.size() > 1 && (index == 0 || index + 1 == files.size());
         hover = -1;
         KillTimer(win, 1);
         KillTimer(win, 2);
@@ -651,7 +781,7 @@ struct App {
         // A failed decode still has a position in the list and a valid neighbour.
         if (preload && !loading && files.size() > 1 && !IsIconic(win) && W && H) {
             // Keep the last view and prepare the next one in the browsing direction.
-            loader.prefetch(files[wrapped(browseDirection)], previewBounds(), rawMode);
+            loader.prefetch(files[wrapped(slides.active ? 1 : browseDirection)], previewBounds(), rawMode);
         }
     }
     void loadTarget(int direction, bool burst, bool wheel) {
@@ -661,6 +791,7 @@ struct App {
             if (!tile)
                 schedule({});
             timer();
+            armSlides();
             preloadNext();
             redraw();
             return;
@@ -671,6 +802,7 @@ struct App {
         loader.request(win, files[index], rawMode, {}, previewBounds(), burst && !wheel);
     }
     void open(Path path, size_t restoreMember = detachedFrame) {
+        stopSlides(false);
         refreshMember.clear();
         if (restoreMember < files.size() && files[restoreMember].archive) {
             // Entry indices can change when a ZIP is rewritten. Preserve the
@@ -902,6 +1034,28 @@ struct App {
         adapt();
         redraw();
     }
+    void addSlideshowMenu(ActionsMenu &m) const {
+        auto show = m.branch(L"幻灯片放映", L"\uE786",
+                             slides.active ? (slides.paused ? L"已暂停" : L"放映中") : L"F6");
+        if (slides.active) {
+            m.add(show, SlidePause, slides.paused ? L"继续放映" : L"暂停放映",
+                  slides.paused ? L"\uE768" : L"\uE769", L"空格");
+            m.add(show, SlideStop, L"结束放映", L"\uE71A", L"Esc");
+        } else {
+            m.add(show, SlideCurrent, L"从当前图片开始", L"\uE768", L"F6");
+        }
+        m.add(show, SlideBeginning, L"从头开始", L"\uE892", L"Shift+F6");
+        m.add(show, 0, L"");
+        auto effects = m.branch(L"过渡动画", L"\uE8B1", slideEffects[UINT(slides.effect)], show);
+        for (UINT i = 0; i < std::size(slideEffects); ++i)
+            m.add(effects, SlideEffectFirst + i, slideEffects[i], L"", L"", UINT(slides.effect) == i);
+        auto duration = [](UINT seconds) { return std::to_wstring(seconds) + L" 秒"; };
+        auto interval = m.branch(L"切换间隔", L"\uE823", duration(slides.seconds).c_str(), show);
+        for (UINT i = 0; i < std::size(slideSeconds); ++i)
+            m.add(interval, SlideTimeFirst + i, duration(slideSeconds[i]).c_str(), L"", L"",
+                  slides.seconds == slideSeconds[i]);
+        m.add(show, SlideLoop, L"循环放映", L"\uE8EE", L"", slides.loop);
+    }
     void populateMenu(ActionsMenu &m) const {
         auto root = m.root;
         m.add(root, Open, L"打开图片…", L"\uEB9F", L"Ctrl+O");
@@ -910,8 +1064,10 @@ struct App {
             m.separator();
             m.add(root, Prev, L"上一张", L"\uE76B", L"←");
             m.add(root, Next, L"下一张", L"\uE76C", L"→");
+            addSlideshowMenu(m);
             if (pic && pic->frames.size() > 1)
-                m.add(root, Pause, paused ? L"播放" : L"暂停", paused ? L"\uE768" : L"\uE769", L"空格");
+                m.add(root, Pause, paused ? L"播放动图" : L"暂停动图", paused ? L"\uE768" : L"\uE769",
+                      slides.active ? L"" : L"空格");
             auto scale = m.branch(L"缩放方式", L"\uE71E");
             m.add(scale, Fit, L"适应窗口", L"\uE9A6", L"0");
             m.add(scale, Actual, L"原始尺寸", L"", L"1");
@@ -964,6 +1120,7 @@ struct App {
     void menu() {
         if (trackingMenu)
             return;
+        cancelAdvance();
         ActionsMenu m(colors, GetDpiForWindow(win));
         populateMenu(m);
         POINT p;
@@ -980,8 +1137,10 @@ struct App {
             flags |= TPM_BOTTOMALIGN | TPM_CENTERALIGN;
         }
         trackingMenu = true;
+        disarmSlides();
         int result = TrackPopupMenuEx(m.root, flags, p.x, p.y, win, nullptr);
         trackingMenu = false;
+        armSlides();
         if (result)
             action(Action(result));
     }
@@ -996,6 +1155,7 @@ struct App {
     void deleteCurrent() {
         if (!pic || loading || deleting || files.empty() || browsingArchive)
             return;
+        stopSlides();
         const auto path = files[index].path;
         deleting = true;
         auto stamp = pic->stamp;
@@ -1061,6 +1221,8 @@ struct App {
         }
     }
     void action(Action a) {
+        if (a >= SlideCurrent && a <= SlideTimeLast)
+            return slideAction(a);
         if (a == RawPreview || a == RawHighQuality)
             return setRawMode(a == RawPreview ? RawMode::Preview : RawMode::HighQuality);
         if (a == TogglePreload) {
@@ -1329,18 +1491,28 @@ struct App {
             g.label(btn.action == PinWindow && topmost ? L"取消置顶" : btn.name, tip, colors.text, g.body.Get());
         }
     }
+    Graphics::ImageView displayedView() const {
+        if (!pic || !g.bitmap || W <= 0 || bottom() <= 0)
+            return {};
+        bool sharp = tile && tile->area == wanted && g.detail;
+        auto area = sharp ? tile->area : Region{0, 0, pic->sourceWidth(), pic->sourceHeight()};
+        auto dest = RectF(float(area.x), float(area.y), float(area.x + area.w), float(area.y + area.h));
+        float scale = sharp ? z * area.step : z / pic->previewScale();
+        float cell = (sharp ? tile : pic)->hasTransparency && z > 0 ? std::round(10.f * dpi) / z : 0;
+        return {sharp ? g.detail : g.bitmap, view(), dest, scale, cell, W, bottom()};
+    }
     void paint(const RECT *dirty = nullptr) {
         if (!W || !H)
             return;
         // Keep one device across mixed directories. Switching it for every
         // animated file can leave large driver allocations resident.
-        bool partial = dirty && !fullPaint && g.compact && pic && g.bitmap && !imageOnly() &&
+        bool partial = dirty && !fullPaint && g.compact && pic && g.bitmap && !g.outgoing.image && !imageOnly() &&
                        dirty->top >= controlsRect().top && g.width == UINT(W) && g.height == UINT(H);
         fullPaint = false;
         // Avoid destroying and recreating both devices on every resize tick
         // near the switching threshold.
         bool useGpu = W * H > (g.gpuRequested ? 2300000 : 2600000);
-        if (g.dc && useGpu != g.gpuRequested) {
+        if (g.dc && useGpu != g.gpuRequested && !g.outgoing.image) {
             schedule({});
             g = Graphics{};
         }
@@ -1374,25 +1546,17 @@ struct App {
             dc->SetTransform(Matrix3x2F::Identity());
             dc->PushAxisAlignedClip(RectF(0, float(controlsRect().top), W, H), D2D1_ANTIALIAS_MODE_ALIASED);
         }
-        dc->Clear(ColorF(imageOnly() ? 0x000000 : colors.canvas));
+        UINT background = imageOnly() ? 0x000000 : colors.canvas;
+        dc->Clear(ColorF(background));
         float w = W / dpi, b = bottom() / dpi;
         auto base = Matrix3x2F::Scale(dpi, dpi);
-        if (pic && g.bitmap) {
-            dc->SetTransform(view());
-            bool sharp = tile && tile->area == wanted && g.detail;
-            auto area = sharp ? tile->area : Region{0, 0, pic->sourceWidth(), pic->sourceHeight()};
-            auto dest = RectF(float(area.x), float(area.y), float(area.x + area.w), float(area.y + area.h));
-            float scale = sharp ? z * area.step : z / pic->previewScale();
-            auto image = sharp ? g.detail.Get() : g.bitmap.Get();
-            if ((sharp ? tile : pic)->hasTransparency && z > 0)
-                g.drawCheckerboard(dest, std::round(10.f * dpi) / z);
-            if (g.accelerated && scale < 1)
-                g.accelerated->DrawBitmap(image, &dest, 1.f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-                                          nullptr);
-            else
-                dc->DrawBitmap(image, &dest, 1.f,
-                               scale == 1 ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
-                                          : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        auto current = displayedView();
+        if (current.image) {
+            if (g.outgoing.image) {
+                float t = std::min(1.f, float(GetTickCount64() - slides.animationStart) / Slideshow::animationMs);
+                g.drawTransition(current, slides.effect, t, background);
+            } else
+                g.drawView(current);
         } else {
             dc->SetTransform(base);
             if (tooLarge || !message.empty())
@@ -1406,9 +1570,12 @@ struct App {
             auto tip = RectF(w / 2 - 62, 18, w / 2 + 62, 54);
             g.rect(tip, colors.panel, 18);
             g.label(message, tip, colors.text, g.body.Get());
-        } else if (!borderless() && boundaryUntil > GetTickCount64()) {
+        } else if ((!borderless() || slideNotice) && boundaryUntil > GetTickCount64()) {
             float half = detailNotice.empty() ? 62.f : 155.f;
-            auto tip = RectF(w / 2 - half, 18, w / 2 + half, 54);
+            if (slideNotice)
+                half = std::min({half, 20.f + 6.5f * float(detailNotice.size()), std::max(1.f, w / 2 - 5)});
+            float top = std::clamp((b - 36) / 2, 0.f, 18.f);
+            auto tip = RectF(w / 2 - half, top, w / 2 + half, top + 36);
             g.rect(tip, colors.panel, 18);
             g.label(detailNotice.empty() ? (index == 0 ? L"已到第一张" : L"已到最后一张") : detailNotice,
                     tip, colors.text, g.body.Get());
@@ -1452,6 +1619,7 @@ struct App {
                 preferences = Path(exe).replace_extension(L".ini");
                 preload = GetPrivateProfileIntW(L"View", L"Preload", 1, preferences.c_str()) != 0;
                 rawMode = readRawMode(preferences);
+                slides.read(preferences);
                 auto step = GetPrivateProfileIntW(L"View", L"WheelZoomPercent", 25, preferences.c_str());
                 if (std::find(std::begin(wheelSteps), std::end(wheelSteps), step) != std::end(wheelSteps))
                     wheelStep = step;
@@ -1519,11 +1687,14 @@ struct App {
         }
         case loaded: {
             HRESULT hr;
+            auto previous = slides.advancing && slides.effect != SlideEffect::Cut && !IsIconic(win)
+                                ? displayedView() : Graphics::ImageView{};
             float oldWidth = reloadingRaw && pic ? iw() * z : 0;
             float oldHeight = reloadingRaw && pic ? ih() * z : 0;
             auto oldSource = pic ? pic->rawSource : Image::RawSource::None;
             if (loader.take(UINT(wp), pic, hr, preload && displayedIndex != detachedFrame && !IsIconic(win))) {
                 loading = false;
+                slides.advancing = false;
                 bool preserve = pic && oldWidth > 0 && oldHeight > 0;
                 reloadingRaw = false;
                 resetView(preserve);
@@ -1559,7 +1730,13 @@ struct App {
                                                 : L"无法打开图片，请检查文件或系统解码器";
                 followPicture();
                 adapt();
+                if (previous.image && pic && g.dc && !IsIconic(win) &&
+                    SetTimer(win, Slideshow::animationTimer, 16, nullptr)) {
+                    g.outgoing = std::move(previous);
+                    slides.animationStart = GetTickCount64();
+                }
                 timer();
+                armSlides();
                 preloadNext();
                 redraw();
             }
@@ -1605,6 +1782,18 @@ struct App {
             return 0;
         }
         case WM_TIMER:
+            if (wp == Slideshow::advanceTimer) {
+                advanceSlide();
+                return 0;
+            }
+            if (wp == Slideshow::animationTimer) {
+                if (!g.outgoing.image || GetTickCount64() - slides.animationStart >= Slideshow::animationMs) {
+                    KillTimer(win, Slideshow::animationTimer);
+                    g.outgoing = {};
+                }
+                redraw();
+                return 0;
+            }
             if (wp == 6) {
                 preloadNext();
                 return 0;
@@ -1625,6 +1814,7 @@ struct App {
                 if (GetTickCount64() >= boundaryUntil) {
                     KillTimer(win, 4);
                     boundaryUntil = 0;
+                    slideNotice = false;
                     redraw();
                 }
                 return 0;
@@ -1713,13 +1903,26 @@ struct App {
             SetWindowPos(win, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER);
             return 0;
         }
+        case WM_ENABLE:
+            if (slides.active) {
+                if (wp)
+                    armSlides();
+                else {
+                    cancelAdvance();
+                    disarmSlides();
+                }
+            }
+            break;
         case WM_SIZE:
             captionVisible = false;
             captionHot = -1;
             W = LOWORD(lp);
             H = HIWORD(lp);
             KillTimer(win, 6);
+            endTransition();
             if (wp == SIZE_MINIMIZED) {
+                cancelAdvance();
+                disarmSlides();
                 welcomeMark.clear();
                 schedule({});
                 loader.trim();
@@ -1731,6 +1934,8 @@ struct App {
             }
             if (!g.dc)
                 timer();
+            if (slides.active && !slides.due)
+                armSlides();
             if (preload && !loading && files.size() > 1)
                 SetTimer(win, 6, 180, nullptr);
             adapt();
@@ -1906,7 +2111,9 @@ struct App {
             case VK_ESCAPE:
                 if (lp & (1LL << 30))
                     break;
-                if (full)
+                if (slides.active)
+                    action(SlideStop);
+                else if (full)
                     fullscreen();
                 else if (borderless())
                     setBorderMode(BorderOff);
@@ -1943,7 +2150,12 @@ struct App {
                 }
                 break;
             case VK_SPACE:
-                action(Pause);
+                if (!(lp & (1LL << 30)))
+                    action(slides.active ? SlidePause : Pause);
+                break;
+            case VK_F6:
+                if (!(lp & (1LL << 30)))
+                    action(GetKeyState(VK_SHIFT) < 0 ? SlideBeginning : slides.active ? SlideStop : SlideCurrent);
                 break;
             case VK_F5:
                 action(Refresh);
@@ -1991,6 +2203,7 @@ struct App {
                 saveWindowState();
             break;
         case WM_DESTROY:
+            stopSlides(false);
             scanner.cancel();
             loader.clear(true);
             detailLoader.clear(true);

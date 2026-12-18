@@ -1,5 +1,7 @@
 #pragma once
+#include "slideshow.h"
 #include "viewer.h"
+#include <cmath>
 #include <d2d1_1.h>
 #include <d3d11.h>
 #include <dwrite.h>
@@ -61,6 +63,15 @@ struct Graphics {
     UINT width = 0, height = 0;
     bool gpuRequested = false;
     bool sharedStill = false;
+    // Hold just the displayed Direct2D bitmap during a transition. Its device
+    // lifetime matches this render target, including when switching to the GPU.
+    struct ImageView {
+        ComPtr<ID2D1Bitmap> image;
+        Matrix3x2F transform = Matrix3x2F::Identity();
+        D2D1_RECT_F dest{};
+        float scale = 1, cell = 0;
+        float width = 0, height = 0;
+    } outgoing;
     bool upload(const Picture &source, UINT frame, ComPtr<ID2D1Bitmap> &dest) {
         auto props = BitmapProperties(PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
         if (compact && source->frames.size() == 1) {
@@ -189,6 +200,57 @@ struct Graphics {
     void rect(D2D1_RECT_F area, UINT color, float radius = 0) {
         brush->SetColor(ColorF(color));
         dc->FillRoundedRectangle(RoundedRect(area, radius, radius), brush.Get());
+    }
+    void drawView(const ImageView &v, float x = 0, float y = 0) {
+        dc->SetTransform(v.transform * Matrix3x2F::Translation(x, y));
+        if (v.cell > 0)
+            drawCheckerboard(v.dest, v.cell);
+        if (accelerated && v.scale < 1)
+            accelerated->DrawBitmap(v.image.Get(), &v.dest, 1.f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                                    nullptr);
+        else
+            dc->DrawBitmap(v.image.Get(), &v.dest, 1.f,
+                           v.scale == 1 ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                                        : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    }
+    void drawTransition(const ImageView &next, SlideEffect effect, float progress, UINT background) {
+        float w = next.width, h = next.height;
+        auto canvas = RectF(0, 0, w, h);
+        auto identity = Matrix3x2F::Identity();
+        dc->SetTransform(identity);
+        dc->PushAxisAlignedClip(canvas, D2D1_ANTIALIAS_MODE_ALIASED);
+        // BorderFollow can change the viewport between the two pictures.
+        auto old = outgoing;
+        if (w != old.width || h != old.height) {
+            float s = std::min(w / old.width, h / old.height);
+            old.transform = old.transform * Matrix3x2F::Scale(s, s) *
+                            Matrix3x2F::Translation((w - s * old.width) / 2, (h - s * old.height) / 2);
+            old.scale *= s;
+        }
+        float t = progress * progress * (3.f - 2.f * progress);
+        if (effect == SlideEffect::Fade) {
+            drawView(old);
+            dc->SetTransform(identity);
+            // Fade the entire incoming canvas as one opaque group, including
+            // letterboxing and the checkerboard behind translucent pixels.
+            auto layer = LayerParameters(canvas);
+            layer.opacity = t;
+            dc->PushLayer(layer, nullptr);
+            rect(canvas, background);
+            drawView(next);
+            dc->PopLayer();
+        } else {
+            float x = effect == SlideEffect::Left ? std::round(w * (1 - t)) : 0;
+            float y = effect == SlideEffect::Up ? std::round(h * (1 - t)) : 0;
+            drawView(old, x ? x - w : 0, y ? y - h : 0);
+            dc->SetTransform(identity);
+            float inset = effect == SlideEffect::Reveal ? std::floor(w * (1 - t) / 2) : 0;
+            dc->PushAxisAlignedClip(RectF(x + inset, y, w - inset, h), D2D1_ANTIALIAS_MODE_ALIASED);
+            dc->Clear(ColorF(background));
+            drawView(next, x, y);
+            dc->PopAxisAlignedClip();
+        }
+        dc->PopAxisAlignedClip();
     }
     void label(const wstring &str, D2D1_RECT_F area, UINT color, IDWriteTextFormat *font,
                DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_CENTER) {

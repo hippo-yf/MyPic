@@ -38,6 +38,7 @@
 .\build\Release\ViewerTest.exe --preload-check test
 .\build\Release\ViewerTest.exe --preload-check-hd test
 .\build\Release\ViewerTest.exe --window-state
+.\build\Release\ViewerTest.exe --slideshow
 .\build\Release\ViewerTest.exe --changes
 .\build\Release\ViewerTest.exe --transparency
 .\build\Release\ViewerTest.exe test\smoke
@@ -47,6 +48,8 @@
 `--zoom-check` 和 `--preload-check` 默认使用 RAW 预览，加上 `-hd` 后缀验证高清模式。`--raw-mode` 检查菜单、完整和精简信息栏的点击切换、设置保存、连续切换及前后缓存。该测试可传入目录或压缩包，按名称排序的前两张 RAW 需同时具备内嵌 JPEG 和可用的系统 RAW 解码器。
 
 `--window-state` 检查窗口恢复、悬浮按钮和奇偶尺寸切换时的中心位置。`--changes` 在构建目录中创建独立副本，检查连续打开、缓存失效、缩放和删除确认期间的文件替换。
+
+`--slideshow` 用离屏画面检查淡入淡出、推移和中心展开的起始帧、中间帧及末帧，再验证放映起点、间隔、循环、暂停、停止、最小化、预加载、坏图、动图和窗口模式。压缩包内自动翻图和刷新时结束放映由 `archive_check.py` 覆盖。
 
 `--transparency` 使用项目图标和截图检查透明度识别、半透明边缘的混色、图片外的留白，以及旋转、镜像、DPI 变化和局部放大时的棋盘格位置。
 

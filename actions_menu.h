@@ -45,9 +45,9 @@ struct ActionsMenu : PopupStyle {
         item.dwItemData = reinterpret_cast<ULONG_PTR>(&row);
         InsertMenuItem(m, UINT(-1), TRUE, &item);
     }
-    HMENU branch(LPCWSTR name, LPCWSTR symbol, LPCWSTR value = L"") {
+    HMENU branch(LPCWSTR name, LPCWSTR symbol, LPCWSTR value = L"", HMENU parent = nullptr) {
         auto sub = makeMenu();
-        add(root, 0, name, symbol, value, false, 0, sub);
+        add(parent ? parent : root, 0, name, symbol, value, false, 0, sub);
         return sub;
     }
     void separator() { add(root, 0, L""); }

@@ -239,7 +239,7 @@ static bool popupTest(App &app, const Path &path) {
             m.draw(dc, {0, y, 264, y + height}, row, i == 1);
             y += height;
         }
-        if (branches != 7)
+        if (branches != 8)
             return false;
         for (LPCWSTR failure : {LPCWSTR{}, RecycleDialog::cannotRecycle, RecycleDialog::fileChanged}) {
             RecycleDialog prompt(owner, app.colors, path, failure);
@@ -443,6 +443,55 @@ static bool transparencyTest() {
         if (output[(8 * side + x) * 4] != (x / 10 % 2 ? 230 : 255))
             return false;
     std::cout << "Transparency, alpha blending, image bounds, DPI, rotation and zoom tile PASS" << std::endl;
+    return true;
+}
+
+// Exercise Direct2D's real layer and clipping behavior without depending on a
+// visible desktop. The incoming slide is blue and the outgoing one is red.
+static bool slidePixels() {
+    Graphics g;
+    constexpr UINT w = 160, h = 100;
+    ComPtr<IWICImagingFactory> wic;
+    ComPtr<IWICBitmap> surface;
+    ComPtr<ID2D1Factory> factory;
+    check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)));
+    check(wic->CreateBitmap(w, h, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &surface));
+    check(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf()));
+    auto format = PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+    check(factory->CreateWicBitmapRenderTarget(surface.Get(),
+          RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE, format, 96, 96), &g.dc));
+    check(g.dc->CreateSolidColorBrush(ColorF(0), &g.brush));
+    auto solid = [&](UINT color) {
+        Graphics::ImageView view{{}, Matrix3x2F::Identity(), RectF(0, 0, w, h), 1, 0, w, h};
+        std::vector<UINT> pixels(w * h, color);
+        check(g.dc->CreateBitmap(SizeU(w, h), pixels.data(), w * 4, BitmapProperties(format), &view.image));
+        return view;
+    };
+    g.outgoing = solid(0xffff0000);
+    auto next = solid(0xff0000ff);
+    Bytes pixels(w * h * 4);
+    for (auto effect : {SlideEffect::Fade, SlideEffect::Left, SlideEffect::Up, SlideEffect::Reveal}) {
+        for (float t : {0.f, .5f, 1.f}) {
+            g.dc->BeginDraw();
+            g.drawTransition(next, effect, t, 0);
+            check(g.dc->EndDraw());
+            check(surface->CopyPixels(nullptr, w * 4, UINT(pixels.size()), pixels.data()));
+            for (UINT y : {15, 70}) {
+                for (UINT x : {10, 60, 105, 145}) {
+                    int blue = t == 0 ? 0 : t == 1 ? 255 : effect == SlideEffect::Fade ? 128 :
+                               255 * (effect == SlideEffect::Left ? x >= w / 2 :
+                                      effect == SlideEffect::Up ? y >= h / 2 : x >= w / 4 && x < 3 * w / 4);
+                    auto pixel = pixels.data() + (y * w + x) * 4;
+                    if (std::abs(pixel[0] - blue) > 2 || std::abs(pixel[2] + blue - 255) > 2) {
+                        std::cerr << "Effect " << int(effect) << " t=" << t << " at " << x << "," << y
+                                  << " blue=" << int(pixel[0]) << ", red=" << int(pixel[2]) << std::endl;
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    std::cout << "Fade, horizontal/vertical slide and reveal pixels PASS" << std::endl;
     return true;
 }
 
@@ -836,6 +885,161 @@ int wmain(int argc, wchar_t **argv) {
         }
         return true;
     };
+    if (wstring(argv[1]) == L"--slideshow") {
+        if (!slidePixels())
+            return 190;
+        app.preferences = app.preferences.parent_path() /
+                          (L"slideshow-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
+        if (fs::exists(app.preferences))
+            return 191;
+        app.slides.read(app.preferences);
+        if (app.slides.seconds != 3 || app.slides.loop || app.slides.effect != SlideEffect::Fade)
+            return 192;
+        app.preload = true;
+        app.files = {L"artwork/viewer.png", L"artwork/screenshot.png", L"test/preload/01.jpg"};
+        app.index = 1;
+        app.request();
+        auto ready = [&](size_t i) {
+            return wait([&] { return !app.loading && app.pic && app.displayedIndex == i; });
+        };
+        auto press = [&](UINT key) { SendMessage(hwnd, WM_KEYDOWN, key, 0); };
+        auto advance = [&] {
+            if (app.slides.due)
+                app.slides.due = GetTickCount64();
+            SendMessage(hwnd, WM_TIMER, Slideshow::advanceTimer, 0);
+        };
+        if (!ready(1) || !wait([&] { return app.loader.hasPreview(app.files[2], app.previewBounds()); }))
+            return 193;
+        app.paint();
+        auto hits = app.loader.cacheHits.load();
+        app.action(SlideTimeFirst);
+        press(VK_F6);
+        if (!app.slides.active || app.slides.paused || !app.slides.due || app.index != 1 || app.imageOnly())
+            return 194;
+        SendMessage(hwnd, WM_TIMER, Slideshow::advanceTimer, 0);
+        if (app.index != 1 || !ready(2) || app.loader.cacheHits == hits || !app.g.outgoing.image)
+            return 195;
+        app.paint();
+        if (!wait([&] { return !app.g.outgoing.image; }) || !wait([&] { return !app.slides.active; }) ||
+            app.index != 2 || app.loading || app.slides.due)
+            return 196;
+        app.action(Action(SlideTimeLast));
+        app.action(SlideLoop);
+        app.action(Action(SlideEffectFirst + int(SlideEffect::Left)));
+        Slideshow saved;
+        saved.read(app.preferences);
+        if (saved.active || !saved.loop || saved.seconds != 60 || saved.effect != SlideEffect::Left)
+            return 197;
+        ActionsMenu options(app.colors, 96);
+        app.populateMenu(options);
+        for (Action a : {SlideLoop, SlideTimeLast, Action(SlideEffectFirst + int(SlideEffect::Left))}) {
+            UINT state = GetMenuState(options.root, a, MF_BYCOMMAND);
+            if (state == UINT(-1) || !(state & MF_CHECKED))
+                return 198;
+        }
+        app.action(SlideBeginning);
+        if (!ready(0) || !app.slides.active)
+            return 199;
+        press(VK_SPACE);
+        advance();
+        if (!app.slides.paused || app.index || app.slides.due || app.paused)
+            return 200;
+        press(VK_RIGHT);
+        if (!ready(1) || app.slides.due)
+            return 201;
+        press(VK_SPACE);
+        advance();
+        if (!app.loading || !app.slides.advancing || app.slides.due)
+            return 202;
+        press(VK_ESCAPE);
+        if (app.slides.active || app.loading || app.index != 1 || !IsWindow(hwnd))
+            return 203;
+        for (Action mode : {BorderFixed, BorderFollow, Full}) {
+            app.action(mode);
+            auto border = app.borderMode;
+            press(VK_END);
+            if (!ready(2))
+                return 204;
+            app.paint();
+            press(VK_F6);
+            advance();
+            if (!ready(0) || !app.slides.active || app.full != (mode == Full) || app.borderMode != border)
+                return 205;
+            app.paint();
+            press(VK_ESCAPE);
+            if (app.slides.active || app.full != (mode == Full) || app.borderMode != border || app.g.outgoing.image)
+                return 206;
+        }
+        app.action(Full);
+        app.action(BorderOff);
+        app.action(TogglePreload);
+        app.action(SlideEffectFirst);
+        app.action(SlideCurrent);
+        advance();
+        EnableWindow(hwnd, FALSE);
+        if (app.index != 0 || app.loading || app.slides.due)
+            return 216;
+        EnableWindow(hwnd, TRUE);
+        if (!app.slides.due)
+            return 217;
+        advance();
+        SendMessage(hwnd, WM_SIZE, SIZE_MINIMIZED, 0);
+        advance();
+        if (app.index != 0 || app.loading || app.slides.due || !app.slides.active)
+            return 207;
+        SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(client.right, client.bottom));
+        advance();
+        if (!ready(1) || app.g.outgoing.image || !app.slides.due)
+            return 208;
+        // The larger client triggers DXGI on supported systems. Paint both
+        // during and after a crossfade, including any software fallback.
+        SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(2240, 1344));
+        app.paint();
+        app.action(Action(SlideEffectFirst + int(SlideEffect::Fade)));
+        advance();
+        if (!ready(2) || !app.g.outgoing.image)
+            return 218;
+        app.paint();
+        if (!wait([&] { return !app.g.outgoing.image; }))
+            return 219;
+        app.paint();
+        std::cout << "Large-window fade PASS, GPU path " << bool(app.g.accelerated) << std::endl;
+        SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(client.right, client.bottom));
+        app.open(L"test/smoke/11.gif");
+        if (!wait([&] { return app.files.size() >= 2 && !app.loading && app.pic && app.pic->frames.size() > 1; })
+            || app.slides.active || app.slides.due)
+            return 209;
+        press(VK_F6);
+        press(VK_SPACE);
+        if (!app.slides.paused || app.paused || !wait([&] { return app.frame > 0; }))
+            return 210;
+        press(VK_F6);
+        press(VK_SPACE);
+        if (app.slides.active || !app.paused)
+            return 211;
+        app.action(SlideBeginning);
+        if (!ready(0))
+            return 212;
+        app.action(SlideStop);
+        app.open(L"test/smoke/12-broken.jpg");
+        if (!wait([&] { return !app.loading && !app.pic && app.files.size() > 1; }))
+            return 213;
+        app.action(SlideCurrent);
+        size_t next = app.wrapped(1);
+        advance();
+        if (!ready(next) || !app.slides.active || !app.slides.due)
+            return 214;
+        app.action(SlideStop);
+        app.files = {app.files[app.index]};
+        app.index = app.displayedIndex = 0;
+        app.action(SlideCurrent);
+        if (app.slides.active || app.slides.due)
+            return 215;
+        DestroyWindow(hwnd);
+        fs::remove(app.preferences);
+        std::cout << "Slideshow controls, interval, preload, end, loop, modes, cancellation and GIF PASS" << std::endl;
+        return 0;
+    }
     if (wstring(argv[1]) == L"--changes") {
         // All replacements happen in a new, private fixture directory.
         auto dir = app.preferences.parent_path() / (L"changes-" + std::to_wstring(GetCurrentProcessId()));
@@ -1161,18 +1365,21 @@ int wmain(int argc, wchar_t **argv) {
         if (app.index || !app.pic)
             return 135;
         if (app.files.size() > 1) {
-            app.action(Next);
-            if (!wait([&] { return !app.loading; }) || !app.pic)
+            app.paint();
+            app.action(SlideCurrent);
+            app.slides.due = GetTickCount64();
+            SendMessage(hwnd, WM_TIMER, Slideshow::advanceTimer, 0);
+            if (!wait([&] { return !app.loading; }) || !app.pic || !app.slides.active || app.index != 1)
                 return 165;
             auto member = app.files[app.index];
             app.action(Refresh);
-            if (!wait([&] { return !app.loading; }) || !app.pic || app.index != 1 ||
+            if (app.slides.active || !wait([&] { return !app.loading; }) || !app.pic || app.index != 1 ||
                 app.files[1].path != member.path || app.files[1].entry != member.entry ||
                 app.files[1].archive == member.archive)
                 return 166;
         }
         DestroyWindow(hwnd);
-        std::cout << "Archive browsing, read-only, wheel cache hits, preload toggle and refresh PASS" << std::endl;
+        std::cout << "Archive browsing, cache hits, preload toggle, slideshow and refresh PASS" << std::endl;
         return 0;
     }
     if (wstring(argv[1]) == L"--raw-error") {
