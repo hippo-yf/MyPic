@@ -6,6 +6,7 @@ $prog = 'MyPic.Image'
 $app = 'HKCU:\Software\MyPic\Capabilities'
 $registered = 'HKCU:\Software\RegisteredApplications'
 $extensions = '.jpg','.jpeg','.jpe','.jfif','.png','.bmp','.gif','.tiff','.tif','.ico','.webp','.heif','.heic','.avif','.wdp','.jxr'
+$extensions += '.cr2','.cr3','.nef','.nrw','.arw','.dng','.raf','.rw2','.orf','.pef','.srw','.raw'
 function Set-ViewerValue($key,$name,$value) {
     if (!(Test-Path -LiteralPath $key)) { [void](New-Item -Path $key -Force) }
     if ($name -eq '(default)') { Set-Item -LiteralPath $key -Value $value }

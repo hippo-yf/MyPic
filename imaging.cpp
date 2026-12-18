@@ -271,8 +271,68 @@ static void wicPixels(IWICImagingFactory *factory, IWICBitmapSource *frame, Regi
     check(conv->CopyPixels(nullptr, area.cols() * 4, UINT(pixels.size()), pixels.data()));
 }
 
+// A RAW file can contain a small thumbnail, a camera-rendered JPEG and
+// lossless JPEG sensor data. Only consider ordinary 8-bit display images.
+static Picture embeddedJpeg(const Path &path, std::stop_token cancel, Region region, SIZE bounds,
+                            UINT orientation) {
+    InputFile file(path);
+    size_t best = 0;
+    uint64_t largest = 0;
+    unsigned probes = 0;
+    for (size_t i = 0; i + 3 < file.size() && probes < 64; ++i) {
+        if (!(i & 0xffff) && cancel.stop_requested())
+            throw E_ABORT;
+        auto p = file.data() + i;
+        if (p[0] != 0xff || p[1] != 0xd8 || p[2] != 0xff)
+            continue;
+        ++probes;
+        std::unique_ptr<void, decltype(&tj3Destroy)> tj(tj3Init(TJINIT_DECOMPRESS), tj3Destroy);
+        if (!tj || tj3DecompressHeader(tj.get(), p, std::min<size_t>(file.size() - i, 2 << 20)) ||
+            tj3Get(tj.get(), TJPARAM_PRECISION) != 8 || tj3Get(tj.get(), TJPARAM_LOSSLESS))
+            continue;
+        int w = tj3Get(tj.get(), TJPARAM_JPEGWIDTH), h = tj3Get(tj.get(), TJPARAM_JPEGHEIGHT);
+        if (w > 0 && h > 0 && uint64_t(w) * h > largest) {
+            best = i;
+            largest = uint64_t(w) * h;
+        }
+    }
+    if (!largest)
+        throw WINCODEC_ERR_COMPONENTNOTFOUND;
+    ComPtr<IWICImagingFactory> factory;
+    check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)));
+    ComPtr<IWICStream> stream;
+    check(factory->CreateStream(&stream));
+    // The decoder only reads this stream. Keep the mapping alive until CopyPixels completes.
+    check(stream->InitializeFromMemory(const_cast<BYTE *>(file.data() + best), DWORD(file.size() - best)));
+    ComPtr<IWICBitmapDecoder> decoder;
+    check(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder));
+    ComPtr<IWICBitmapFrameDecode> frame;
+    check(decoder->GetFrame(0, &frame));
+    ComPtr<IWICMetadataQueryReader> tags;
+    frame->GetMetadataQueryReader(&tags);
+    auto img = std::make_shared<Image>();
+    orientation = meta(tags.Get(), L"/app1/ifd/{ushort=274}", orientation);
+    if (orientation >= 2 && orientation <= 8)
+        img->orientation = orientation;
+    if (img->orientation >= 5)
+        std::swap(bounds.cx, bounds.cy);
+    UINT w, h;
+    check(frame->GetSize(&w, &h));
+    img->area = selectArea(w, h, region, bounds);
+    img->width = img->area.cols();
+    img->height = img->area.rows();
+    Bytes pixels(checkedSize(img->width, img->height));
+    if (cancel.stop_requested())
+        throw E_ABORT;
+    wicPixels(factory.Get(), frame.Get(), img->area, pixels);
+    img->frames.push_back({std::move(pixels)});
+    if (!region.w)
+        photoInfo(*img, tags.Get(), true);
+    return img;
+}
+
 static Picture decodeImage(const Path &path, std::stop_token cancel, Region region, SIZE bounds,
-                           bool prefetch) {
+                           bool prefetch, bool raw, UINT &rawOrientation) {
     if (same(path.extension(), L".webp"))
         return webp(path, cancel, region, bounds, prefetch);
     ComPtr<IWICImagingFactory> factory;
@@ -310,6 +370,15 @@ static Picture decodeImage(const Path &path, std::stop_token cancel, Region regi
             meta(tags.Get(), L"/app1/ifd/{ushort=274}", meta(tags.Get(), L"/ifd/{ushort=274}", 1));
         if (!gif && orientation >= 2 && orientation <= 8)
             img->orientation = orientation;
+        if (raw) {
+            rawOrientation = img->orientation;
+            // Generic TIFF may expose a thumbnail or a monochrome sensor plane as frame 0.
+            ComPtr<IWICBitmapDecoderInfo> info;
+            CLSID cls{};
+            if (SUCCEEDED(decoder->GetDecoderInfo(&info)) && SUCCEEDED(info->GetCLSID(&cls)) &&
+                cls == CLSID_WICTiffDecoder)
+                throw WINCODEC_ERR_COMPONENTNOTFOUND;
+        }
         UINT w, h;
         check(frame->GetSize(&w, &h));
         Region area{0, 0, w, h, 1};
@@ -324,6 +393,8 @@ static Picture decodeImage(const Path &path, std::stop_token cancel, Region regi
         }
         auto bytes = checkedSize(area.cols(), area.rows());
         Bytes pixels(bytes);
+        // A camera preview may have a different crop or lens correction even at
+        // the same aspect ratio. Scale and crop the same frame at every zoom level.
         if (area.previewW || format != GUID_ContainerFormatJpeg || !jpegPixels(path, w, h, area, pixels, cancel)) {
             if (cancel.stop_requested())
                 throw E_ABORT;
@@ -361,12 +432,25 @@ static Picture decodeImage(const Path &path, std::stop_token cancel, Region regi
 }
 
 Picture decode(const Path &path, std::stop_token cancel, Region region, SIZE bounds, bool prefetch) {
-    auto img = decodeImage(path, cancel, region, bounds, prefetch);
+    bool raw = cameraRaw(path);
+    bool embedded = false;
+    UINT orientation = 1;
+    Picture img;
+    try {
+        img = decodeImage(path, cancel, region, bounds, prefetch, raw, orientation);
+    } catch (HRESULT hr) {
+        if (!raw || hr == E_ABORT || hr == E_OUTOFMEMORY || cancel.stop_requested())
+            throw;
+        img = embeddedJpeg(path, cancel, region, bounds, orientation);
+        embedded = true;
+    }
     if (!region.w) {
         auto ext = path.extension().wstring();
         if (!ext.empty())
             ext.erase(0, 1);
         CharUpperBuffW(ext.data(), DWORD(ext.size()));
+        if (embedded)
+            ext += L"  内嵌 JPEG 预览";
         std::error_code ec;
         auto bytes = fs::file_size(path, ec);
         if (!ec)

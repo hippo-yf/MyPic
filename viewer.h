@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -16,9 +17,23 @@ using std::wstring;
 namespace fs = std::filesystem;
 using Path = fs::path;
 using Bytes = std::vector<BYTE>;
-inline constexpr LPCWSTR imageExtensions[] = {L".jpg",  L".jpeg", L".jpe", L".jfif", L".png",  L".bmp",
-                                              L".gif",  L".tiff", L".tif", L".ico",  L".webp", L".heif",
-                                              L".heic", L".avif", L".wdp", L".jxr"};
+inline constexpr LPCWSTR rawExtensions[] = {L".cr2", L".cr3", L".nef", L".nrw", L".arw", L".dng",
+                                            L".raf", L".rw2", L".orf", L".pef", L".srw", L".raw"};
+inline constexpr auto imageExtensions = [] {
+    constexpr LPCWSTR common[] = {L".jpg", L".jpeg", L".jpe", L".jfif", L".png", L".bmp", L".gif", L".tiff",
+                                  L".tif", L".ico", L".webp", L".heif", L".heic", L".avif", L".wdp", L".jxr"};
+    std::array<LPCWSTR, std::size(common) + std::size(rawExtensions)> all{};
+    std::copy(std::begin(rawExtensions), std::end(rawExtensions),
+              std::copy(std::begin(common), std::end(common), all.begin()));
+    return all;
+}();
+inline bool cameraRaw(const Path &path) {
+    auto ext = path.extension();
+    for (auto candidate : rawExtensions)
+        if (!_wcsicmp(candidate, ext.c_str()))
+            return true;
+    return false;
+}
 inline void check(HRESULT hr) {
     if (FAILED(hr))
         throw hr;

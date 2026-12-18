@@ -1353,6 +1353,7 @@ struct App {
                 KillTimer(win, 3);
                 message = pic                   ? L""
                           : hr == E_OUTOFMEMORY ? L"图片或动画超出解码内存限制"
+                          : cameraRaw(files[index]) ? L"无法读取 RAW，请检查文件或安装 RAW 图像扩展"
                                                 : L"无法打开图片，请检查文件或系统解码器";
                 followPicture();
                 adapt();

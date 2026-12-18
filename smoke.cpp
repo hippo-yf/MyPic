@@ -312,8 +312,66 @@ static ULONGLONG cpuUs() {
     auto ticks = [](FILETIME t) { return (ULONGLONG(t.dwHighDateTime) << 32) + t.dwLowDateTime; };
     return (ticks(kernel) + ticks(user)) / 10;
 }
+static bool zoomCheck(App &app, const Path &file) {
+    app.resetView();
+    app.pic = decode(file, {}, {}, {640, 480});
+    app.adapt();
+    auto &pic = *app.pic;
+    auto anchor = app.view().TransformPoint(Point2F(.36f * pic.sourceWidth(), .63f * pic.sourceHeight()));
+    auto inverse = app.view();
+    if (!inverse.Invert())
+        return false;
+    auto source = inverse.TransformPoint(anchor);
+    for (float scale : {1.f, 2.5f, .5f, 1.f}) {
+        app.zoom(scale, anchor.x, anchor.y);
+        auto projected = app.view().TransformPoint(source);
+        if (std::abs(projected.x - anchor.x) > .01f || std::abs(projected.y - anchor.y) > .01f)
+            return false;
+    }
+    if (!pic.area.w || pic.previewScale() == 1) {
+        std::cout << " no detail tile, frames " << pic.frames.size();
+        return !app.visible().w;
+    }
+    auto box = app.visible();
+    if (!box.w || box.step != 1)
+        return false;
+    auto tile = decode(file, {}, box);
+    if (tile->area != box || tile->orientation != pic.orientation)
+        return false;
+    // Average source pixels covering each preview pixel inside the visible crop.
+    double error = 0;
+    unsigned count = 0;
+    auto edge = [](UINT i, UINT size, UINT scaled) {
+        return UINT((uint64_t(i) * size + scaled / 2) / scaled);
+    };
+    for (UINT y = 0; y < pic.height; ++y) {
+        auto t = edge(y, pic.sourceHeight(), pic.height), b = edge(y + 1, pic.sourceHeight(), pic.height);
+        if (t < box.y || b > box.y + box.h)
+            continue;
+        for (UINT x = 0; x < pic.width; ++x) {
+            auto l = edge(x, pic.sourceWidth(), pic.width), r = edge(x + 1, pic.sourceWidth(), pic.width);
+            if (l < box.x || r > box.x + box.w)
+                continue;
+            for (UINT c = 0; c < 4; ++c) {
+                double sum = 0;
+                for (UINT j = t; j < b; ++j)
+                    for (UINT i = l; i < r; ++i)
+                        sum += tile->frames[0].pixels[((j - box.y) * box.w + i - box.x) * 4 + c];
+                error += std::abs(sum / ((r - l) * (b - t)) - pic.frames[0].pixels[(y * pic.width + x) * 4 + c]);
+                ++count;
+            }
+        }
+    }
+    if (!count)
+        return false;
+    std::cout << " mean error " << error / count;
+    // Allow filtering differences between preview and full-resolution decoding.
+    return error / count < 5;
+}
+
 int wmain(int argc, wchar_t **argv) {
-    if (argc != 2 && !(argc == 3 && fs::is_regular_file(argv[1]) && fs::is_regular_file(argv[2])))
+    bool zoomTest = argc == 3 && wstring(argv[1]) == L"--zoom-check";
+    if (!zoomTest && argc != 2 && !(argc == 3 && fs::is_regular_file(argv[1]) && fs::is_regular_file(argv[2])))
         return 1;
     if (wstring(argv[1]) == L"--focus-test" || wstring(argv[1]) == L"--window-state")
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -335,6 +393,23 @@ int wmain(int argc, wchar_t **argv) {
     RECT client{};
     GetClientRect(hwnd, &client);
     SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(client.right, client.bottom));
+    if (zoomTest) {
+        auto files = folderImages(argv[2], {});
+        bool ok = !files.empty();
+        for (const auto &file : files) {
+            std::cout << file.extension().string();
+            bool pass = false;
+            try {
+                pass = zoomCheck(app, file);
+            } catch (HRESULT hr) {
+                std::cout << " HRESULT " << std::hex << hr << std::dec;
+            }
+            std::cout << (pass ? " PASS" : " FAIL") << std::endl;
+            ok &= pass;
+        }
+        DestroyWindow(hwnd);
+        return ok ? 0 : 127;
+    }
     if (wstring(argv[1]) == L"--window-state") {
         for (float dpi : {1.f, 1.25f, 1.5f, 2.f}) {
             App layout;
@@ -526,6 +601,8 @@ int wmain(int argc, wchar_t **argv) {
         return parseRelease(tag) ? 0 : 90;
     }
     if (wstring(argv[1]) == L"--empty") {
+        if (!cameraRaw(L"photo.Cr2") || !cameraRaw(L"photo.NEF") || cameraRaw(L"photo.raw.jpg"))
+            return 121;
         if (!parseRelease(currentVersion) || parseRelease(L"1.2") || parseRelease(L"1.2.3-beta") ||
             parseRelease(L"v1.10.0") <= parseRelease(L"1.9.9"))
             return 91;
@@ -622,6 +699,23 @@ int wmain(int argc, wchar_t **argv) {
         }
         return true;
     };
+    if (wstring(argv[1]) == L"--raw-error") {
+        auto folder = fs::temp_directory_path() / (L"MyPic-raw-" + std::to_wstring(GetCurrentProcessId()));
+        if (!fs::create_directory(folder))
+            return 123;
+        auto file = folder / L"broken.NEF";
+        std::ofstream(file, std::ios::binary) << "bad raw \xff\xd8\xff";
+        app.open(folder);
+        bool ok = wait([&] { return !app.loading && app.message.find(L"RAW") != wstring::npos; }) &&
+                  !app.pic && app.files.size() == 1;
+        DestroyWindow(hwnd);
+        fs::remove(file);
+        fs::remove(folder);
+        if (!ok)
+            return 124;
+        std::cout << "RAW folder discovery and invalid file message PASS" << std::endl;
+        return 0;
+    }
     if (fs::is_regular_file(argv[1])) {
         auto start = GetTickCount64();
         app.open(argv[1]);
@@ -640,6 +734,37 @@ int wmain(int argc, wchar_t **argv) {
         app.paint();
         auto painted = GetTickCount64();
         memory("photo");
+        if (cameraRaw(argv[1])) {
+            auto preview = decode(argv[1], {}, {}, {480, 320}, true);
+            if (preview->area != app.pic->fittedRegion({480, 320}) ||
+                preview->size() > 480 * 320 * 4)
+                return 122;
+            std::cout << "RAW viewport prefetch PASS" << std::endl;
+            // Compare a fitted view with the same pixels requested as a zoomed tile.
+            auto w = preview->sourceWidth(), h = preview->sourceHeight();
+            if (w >= 1024 && h >= 1024 && !(w % 4 || h % 4) &&
+                std::max(w, h) <= 32768 && uint64_t(w) * h / 4 <= previewBudget) {
+                SIZE bounds{LONG(preview->displayWidth() / 4), LONG(preview->displayHeight() / 4)};
+                auto fit = decode(argv[1], {}, {}, bounds);
+                if (fit->width != w / 4 || fit->height != h / 4)
+                    return 125;
+                Region box{w / 16 * 4, h / 16 * 4, 512, 512, 4};
+                auto tile = decode(argv[1], {}, box);
+                unsigned diff = 0;
+                for (UINT y = 4; y < 124; ++y)
+                    for (UINT x = 4; x < 124; ++x) {
+                        auto a = ((box.y / 4 + y) * fit->width + box.x / 4 + x) * 4;
+                        auto b = (y * tile->width + x) * 4;
+                        for (int c = 0; c < 3; ++c)
+                            diff += std::abs(fit->frames[0].pixels[a + c] - tile->frames[0].pixels[b + c]);
+                    }
+                // Allow rounding differences between the two WIC scalers.
+                double meanError = diff / (120. * 120 * 3);
+                std::cout << "RAW view difference " << meanError << std::endl;
+                if (meanError > 2)
+                    return 126;
+            }
+        }
         if (!popupTest(app, fs::absolute(argv[1])))
             return 75;
         if (app.preferences.parent_path().filename().wstring().starts_with(L"theme-check-") &&
@@ -729,7 +854,11 @@ int wmain(int argc, wchar_t **argv) {
             if (!detail())
                 return 13;
             app.zoom(.4f, app.W / 2, app.bottom() / 2);
-            if (!detail())
+            // The fitted preview may already cover 40% zoom on smaller photos.
+            app.paint();
+            if (app.z <= app.pic->previewScale() + 1.f / std::max(app.pic->sourceWidth(), app.pic->sourceHeight())
+                    ? (app.wanted.w || app.tile || app.g.detail)
+                    : !detail())
                 return 14;
             app.action(Left);
             app.action(Fit);

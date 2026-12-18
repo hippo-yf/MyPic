@@ -50,6 +50,8 @@ MyPic 采用 **C++20 + Win32** 构建原生界面，在后台线程解码图片�
 
 支持 JPEG、PNG、BMP、TIFF、ICO，以及 GIF 和 WebP 动图。HEIC、AVIF 需要系统解码器。
 
+相机 RAW 支持打开和浏览 CR2、CR3、NEF、NRW、ARW、DNG、RAF、RW2、ORF、PEF、SRW 和 RAW 文件。MyPic 通过 Windows WIC 解码，具体支持情况取决于相机型号和系统解码器。若无法解码，MyPic 会尝试显示文件内嵌的 JPEG，并在信息栏标注“内嵌 JPEG 预览”。此时分辨率和放大细节受预览图限制，可尝试安装 [Microsoft RAW 图像扩展](https://apps.microsoft.com/detail/9nctdw2w1bh8) 后重新打开。
+
 「更多操作」中的「预加载下一张」默认开启，设置会自动保存。每张静态预览最多占用 32 MiB 像素内存。关闭预加载或最小化窗口会释放前后两张的缓存。动图在切换到该文件时加载。
 
 在「更多操作」中打开「关于和更新」，即可查看当前版本并检查 GitHub 最新正式版。
