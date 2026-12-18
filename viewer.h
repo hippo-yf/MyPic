@@ -3,10 +3,10 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
-#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -60,10 +60,22 @@ struct Region {
 };
 inline constexpr size_t previewBudget = 32ull << 20;
 Region previewRegion(UINT width, UINT height, SIZE bounds);
+// A path can be replaced while it is displayed, even with its timestamp preserved.
+struct FileStamp {
+    DWORD volume;
+    uint64_t id, size, written;
+    bool operator==(const FileStamp &) const = default;
+};
+std::optional<FileStamp> fileStamp(const Path &);
+// Global preference. Image::RawSource records the source actually available.
+enum class RawMode { Preview, HighQuality };
 struct Image {
     enum class RawSource { None, Decoded, EmbeddedPreview };
     RawSource rawSource = RawSource::None;
+    size_t jpegOffset = 0;
+    std::optional<FileStamp> stamp;
     bool animationPreview = false;
+    bool hasTransparency = false;
     // Pixels stay in file order. Only the display axes change for EXIF 5..8.
     UINT orientation = 1;
     UINT width = 0, height = 0;
@@ -102,7 +114,9 @@ bool isArchive(const Path &);
 bool supported(const Path &);
 List archiveImages(const Path &, std::stop_token);
 std::shared_ptr<Bytes> archiveData(const ImageFile &, std::stop_token, bool prefetch);
-Picture decode(const ImageFile &, std::stop_token, Region = {}, SIZE = {}, bool prefetch = false);
+void trimArchiveData(const ImageFile &, bool keepCurrent);
+Picture decode(const ImageFile &, std::stop_token, Region = {}, SIZE = {}, bool prefetch = false,
+               const Image *reference = nullptr, RawMode mode = RawMode::Preview);
 List browse(const Path &, std::stop_token);
 List folderImages(const Path &, std::stop_token);
 constexpr UINT loaded = WM_APP + 1, listed = WM_APP + 2, detailed = WM_APP + 3;

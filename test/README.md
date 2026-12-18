@@ -32,11 +32,27 @@
 
 ```powershell
 .\build\Release\ViewerTest.exe --zoom-check test
+.\build\Release\ViewerTest.exe --zoom-check-hd test
 .\build\Release\ViewerTest.exe --raw-wheel test
+.\build\Release\ViewerTest.exe --raw-mode test
 .\build\Release\ViewerTest.exe --preload-check test
+.\build\Release\ViewerTest.exe --preload-check-hd test
+.\build\Release\ViewerTest.exe --window-state
+.\build\Release\ViewerTest.exe --changes
+.\build\Release\ViewerTest.exe --transparency
 .\build\Release\ViewerTest.exe test\smoke
 .\build\Release\ViewerTest.exe test\preload
 ```
+
+`--zoom-check` 和 `--preload-check` 默认使用 RAW 预览，加上 `-hd` 后缀验证高清模式。`--raw-mode` 检查菜单、完整和精简信息栏的点击切换、设置保存、连续切换及前后缓存。该测试可传入目录或压缩包，按名称排序的前两张 RAW 需同时具备内嵌 JPEG 和可用的系统 RAW 解码器。
+
+`--window-state` 检查窗口恢复、悬浮按钮和奇偶尺寸切换时的中心位置。`--changes` 在构建目录中创建独立副本，检查连续打开、缓存失效、缩放和删除确认期间的文件替换。
+
+`--transparency` 使用项目图标和截图检查透明度识别、半透明边缘的混色、图片外的留白，以及旋转、镜像、DPI 变化和局部放大时的棋盘格位置。
+
+### 大动图测试
+
+安装支持 WebP 的 Pillow 后，运行 `python test/animation_check.py`。脚本生成 3200 × 2000 的 GIF 和 WebP，覆盖整幅首帧、透明区域和有偏移的局部首帧。每次单独运行 `--cover-check`，记录完整动画解码前的进程峰值工作集，并对比预览和完整首帧的对应像素。随后验证目录和 ZIP 中的预加载、播放与回看缓存。
 
 ### 压缩包测试
 

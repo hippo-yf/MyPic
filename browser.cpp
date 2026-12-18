@@ -1,4 +1,4 @@
-#include "viewer.h"
+#include "browser.h"
 #include <exdisp.h>
 #include <shlobj.h>
 #include <shlwapi.h>
@@ -6,7 +6,7 @@
 bool supported(const Path &p) {
     auto ext = p.extension();
     for (auto e : imageExtensions)
-        if (same(ext, e))
+        if (!_wcsicmp(ext.c_str(), e))
             return true;
     return false;
 }
@@ -57,7 +57,9 @@ static List explorer(const Path &file, std::stop_token stop) {
                 continue;
             Path p(raw);
             CoTaskMemFree(raw);
-            if (supported(p) || same(p, file))
+            SFGAOF attrs{};
+            if (same(p, file) || (supported(p) && SUCCEEDED(entry->GetAttributes(SFGAO_FOLDER, &attrs)) &&
+                                  !(attrs & SFGAO_FOLDER)))
                 result.push_back(std::move(p));
         }
         if (!result.empty())
@@ -92,7 +94,71 @@ List folderImages(const Path &folder, std::stop_token stop) {
         throw fs::filesystem_error("Cannot enumerate directory", folder, ec);
     if (stop.stop_requested())
         return {};
-    std::sort(files.begin(), files.end(),
-              [](auto &a, auto &b) { return StrCmpLogicalW(a.path.c_str(), b.path.c_str()) < 0; });
+    std::sort(files.begin(), files.end(), [&](const auto &a, const auto &b) {
+        if (stop.stop_requested())
+            throw E_ABORT;
+        return StrCmpLogicalW(a.path.c_str(), b.path.c_str()) < 0;
+    });
     return files;
+}
+
+void ImageScanner::start(HWND window, Path path, Kind kind) {
+    cancel();
+    std::lock_guard lock(mutex);
+    if (!worker.joinable())
+        worker = std::jthread([this](auto end) { run(end); });
+    stop = std::stop_source{};
+    pending = {window, std::move(path), kind};
+    ready.notify_one();
+}
+
+void ImageScanner::cancel() {
+    std::lock_guard lock(mutex);
+    stop.request_stop();
+    ++generation;
+    pending = {};
+    found = {};
+}
+
+ImageScanner::~ImageScanner() {
+    cancel();
+    // worker is the first member destroyed. Its jthread stops and joins before
+    // any of the state used by run() goes away.
+}
+
+bool ImageScanner::take(UINT id, List &files) {
+    std::lock_guard lock(mutex);
+    if (id != generation)
+        return false;
+    files = std::move(found);
+    return true;
+}
+
+void ImageScanner::run(std::stop_token end) {
+    Apartment com;
+    for (;;) {
+        std::unique_lock lock(mutex);
+        if (!ready.wait(lock, end, [&] { return pending.window != nullptr; }))
+            return;
+        auto job = std::move(pending);
+        pending = {};
+        auto token = stop.get_token();
+        lock.unlock();
+        List result;
+        bool failed = false;
+        try {
+            switch (job.kind) {
+            case Kind::File: result = browse(job.path, token); break;
+            case Kind::Folder: result = folderImages(job.path, token); break;
+            case Kind::Archive: result = archiveImages(job.path, token); break;
+            }
+        } catch (...) {
+            failed = true;
+        }
+        lock.lock();
+        if (!token.stop_requested()) {
+            found = std::move(result);
+            PostMessage(job.window, listed, generation, failed);
+        }
+    }
 }

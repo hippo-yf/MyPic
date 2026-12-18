@@ -4,6 +4,7 @@
 #include "actions_menu.h"
 #include "about.h"
 #include "associations.h"
+#include "browser.h"
 #include "graphics.h"
 #include "loader.h"
 #include "recycle.h"
@@ -50,6 +51,8 @@ enum Action {
     Recycle,
     SetDefaults,
     TogglePreload,
+    RawPreview,
+    RawHighQuality,
     About,
     InfoAll,
     InfoBasic,
@@ -99,10 +102,15 @@ struct App {
     Graphics g;
     Loader loader;
     bool preload = true;
+    RawMode rawMode = RawMode::Preview;
+    bool reloadingRaw = false;
     List files;
     bool browsingArchive = false;
     size_t index = 0;
-    static constexpr size_t removedFrame = SIZE_MAX;
+    // A deleted image or an old RAW rendition may still be painted, but
+    // cannot stand in for the requested image or enter the back cache.
+    static constexpr size_t detachedFrame = SIZE_MAX;
+    static constexpr int rawBadgeHit = -2;
     size_t displayedIndex = 0;
     Picture pic;
     UINT frame = 0;
@@ -130,6 +138,7 @@ struct App {
     bool wheelBurst = false;
     bool showBoundary = false;
     ULONGLONG boundaryUntil = 0;
+    wstring detailNotice;
     Path preferences;
     UINT themeIndex = 0;
     Palette colors = themes[0];
@@ -145,13 +154,10 @@ struct App {
     }
     Action infoMode = InfoAll;
     bool hasInfo() const { return !imageOnly() && !files.empty() && infoMode != InfoOff; }
-    std::mutex scanMutex;
-    List found;
-    UINT generation = 0;
-    std::stop_source scanStop;
-    std::vector<std::future<void>> scans;
+    ImageScanner scanner;
+    Path refreshMember;
+    size_t refreshOccurrence = 0;
     ~App() {
-        scanStop.request_stop();
         if (bigIcon)
             DestroyIcon(bigIcon);
         if (smallIcon)
@@ -231,7 +237,7 @@ struct App {
                Matrix3x2F::Scale(z * mx, z * my) * Matrix3x2F::Translation(W / 2 + dx, bottom() / 2 + dy);
     }
     Region visible() const {
-        if (!pic || !pic->area.w || bottom() <= 0)
+        if (!pic || !pic->area.w || bottom() <= 0 || !(z > 0) || !std::isfinite(z))
             return {};
         if (pic->animationPreview)
             return {0, 0, pic->sourceWidth(), pic->sourceHeight(), 1};
@@ -255,7 +261,7 @@ struct App {
         if (left >= right || top >= low)
             return {};
         UINT step = 1;
-        while (z * step <= .5f)
+        while (step < (1u << 24) && z * step <= .5f)
             step *= 2;
         // Align to JPEG MCU boundaries and keep a margin for small pans.
         auto expand = [&](UINT start, UINT end, UINT limit) {
@@ -386,6 +392,10 @@ struct App {
         float firstWidth() const {
             return (badge.empty() ? 0 : badgeSpace) + basicWidth + (extra.empty() ? 0 : gap + extraWidth);
         }
+        D2D1_RECT_F badgeRect(float bottom) const {
+            float x = (available - firstWidth()) / 2, y = bottom + (second.empty() ? 18 : 10);
+            return RectF(x, y - 9, x + 38, y + 9);
+        }
     } infoLayout;
     void measureInfo(float w) {
         auto &row = infoLayout;
@@ -464,10 +474,14 @@ struct App {
         float y = b + (row.second.empty() ? 18 : 10);
         auto font = row.compactText ? g.infoSmall.Get() : g.body.Get();
         if (!row.badge.empty()) {
-            auto box = RectF(x + .5f, y - 7.5f, x + 37.5f, y + 7.5f);
+            auto r = row.badgeRect(b);
+            auto box = RectF(r.left + .5f, r.top + 1.5f, r.right - .5f, r.bottom - 1.5f);
+            bool hot = hover == rawBadgeHit;
+            if (hot)
+                g.rect(box, colors.accent, 4);
             g.brush->SetColor(ColorF(colors.accent));
             g.dc->DrawRoundedRectangle(RoundedRect(box, 4, 4), g.brush.Get(), 1);
-            g.label(row.badge, RectF(x, y - 9, x + 38, y + 9), colors.accent, g.badge.Get());
+            g.label(row.badge, r, hot ? colors.onAccent : colors.accent, g.badge.Get());
             x += row.badgeSpace;
         }
         g.label(row.basic, RectF(x, y - 10, x + row.basicWidth, y + 10), colors.accent, font);
@@ -513,7 +527,7 @@ struct App {
         }
     }
     void zoom(float value, float x, float y) {
-        if (!pic)
+        if (!pic || !(z > 0) || !std::isfinite(value))
             return;
         float nz = std::clamp(value, 0.001f, 128.f);
         dx = x - W / 2 - (x - W / 2 - dx) * nz / z;
@@ -545,28 +559,32 @@ struct App {
         index = next;
         request(steps > 0 ? 1 : -1, wheel, std::abs(steps) > 1);
     }
-    void resetView() {
+    void resetView(bool preserveTransform = false) {
         schedule({});
         infoLayout = {};
         g.bitmap.Reset();
         frame = 0;
         paused = false;
+        if (preserveTransform)
+            return;
         fit = true;
         turns = 0;
         mx = my = 1;
     }
     void request(int direction = 0, bool wheel = false, bool multi = false) {
+        reloadingRaw = false;
         auto now = GetTickCount64();
         bool rapid = wheel && direction == browseDirection && lastWheelStep && now - lastWheelStep < wheelQuietMs;
         lastWheelStep = wheel ? now : 0;
         browseDirection = direction < 0 ? -1 : 1;
         bool burst = direction && (loading || multi);
-        bool holding = !files.empty() && (direction || displayedIndex == removedFrame) &&
+        bool holding = !files.empty() && (direction || displayedIndex == detachedFrame) &&
                        (pic || !message.empty());
         KillTimer(win, 5);
         wheelDirection = 0;
         KillTimer(win, 4);
         boundaryUntil = 0;
+        detailNotice.clear();
         showBoundary = direction && files.size() > 1 && (index == 0 || index + 1 == files.size());
         hover = -1;
         KillTimer(win, 1);
@@ -600,7 +618,7 @@ struct App {
             redraw();
         }
         if (direction && !rapid && preload && index != displayedIndex &&
-            loader.usePreview(win, files[index], previewBounds())) {
+            loader.usePreview(win, files[index], previewBounds(), rawMode)) {
             SetTimer(win, 3, 500, nullptr);
             return;
         }
@@ -633,7 +651,7 @@ struct App {
         // A failed decode still has a position in the list and a valid neighbour.
         if (preload && !loading && files.size() > 1 && !IsIconic(win) && W && H) {
             // Keep the last view and prepare the next one in the browsing direction.
-            loader.prefetch(files[wrapped(browseDirection)], previewBounds());
+            loader.prefetch(files[wrapped(browseDirection)], previewBounds(), rawMode);
         }
     }
     void loadTarget(int direction, bool burst, bool wheel) {
@@ -650,9 +668,17 @@ struct App {
         loadingSince = GetTickCount64();
         SetTimer(win, 3, 500, nullptr);
         welcomeMark.clear();
-        loader.request(win, files[index], {}, previewBounds(), burst && !wheel);
+        loader.request(win, files[index], rawMode, {}, previewBounds(), burst && !wheel);
     }
-    void open(Path path) {
+    void open(Path path, size_t restoreMember = detachedFrame) {
+        refreshMember.clear();
+        if (restoreMember < files.size() && files[restoreMember].archive) {
+            // Entry indices can change when a ZIP is rewritten. Preserve the
+            // occurrence of a duplicate path in the stable directory order.
+            refreshMember = files[restoreMember].path;
+            refreshOccurrence = std::count_if(files.begin(), files.begin() + restoreMember,
+                [&](const ImageFile &file) { return file.path == refreshMember; });
+        }
         loader.clear(true);
         detailLoader.clear(true);
         loader.trim();
@@ -670,28 +696,8 @@ struct App {
             files = {path};
         index = 0;
         request();
-        scanStop.request_stop();
-        scanStop = std::stop_source{};
-        std::erase_if(scans, [](auto &task) {
-            return task.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-        });
-        scans.push_back(std::async(std::launch::async,
-                                   [this, path, folder, archive = browsingArchive, id = ++generation, token = scanStop.get_token()] {
-                                       Apartment com;
-                                       List result;
-                                       bool error = false;
-                                       try {
-                                           result = archive ? archiveImages(path, token)
-                                                    : folder ? folderImages(path, token) : browse(path, token);
-                                       } catch (...) {
-                                           error = true;
-                                       }
-                                       std::lock_guard guard(scanMutex);
-                                       if (!token.stop_requested()) {
-                                           found = std::move(result);
-                                           PostMessage(win, listed, id, error);
-                                       }
-                                   }));
+        using Kind = ImageScanner::Kind;
+        scanner.start(win, std::move(path), browsingArchive ? Kind::Archive : folder ? Kind::Folder : Kind::File);
     }
     void chooseFolder() {
         ComPtr<IFileOpenDialog> dialog;
@@ -753,8 +759,10 @@ struct App {
                                  (work.bottom - work.top) / desiredHeight});
         LONG width = std::max(1L, std::lround(desiredWidth * scale));
         LONG height = std::max(1L, std::lround(desiredHeight * scale));
-        LONG x = std::clamp((r.left + r.right - width) / 2, work.left, work.right - width);
-        LONG y = std::clamp((r.top + r.bottom - height) / 2, work.top, work.bottom - height);
+        // Round old and new half-sizes independently so odd/even transitions
+        // are reversible, including on monitors with negative coordinates.
+        LONG x = std::clamp(r.left + (r.right - r.left) / 2 - width / 2, work.left, work.right - width);
+        LONG y = std::clamp(r.top + (r.bottom - r.top) / 2 - height / 2, work.top, work.bottom - height);
         SetWindowPos(win, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
     }
     void followPicture() {
@@ -935,6 +943,10 @@ struct App {
         for (UINT i = 0; i < std::size(themes); ++i)
             m.add(choices, ThemeFirst + i, themes[i].name, L"", L"", i == themeIndex, themes[i].accent);
         m.add(root, TogglePreload, L"预加载下一张", L"\uE896", L"", preload);
+        bool preview = rawMode == RawMode::Preview;
+        auto raw = m.branch(L"RAW 加载方式", L"\uE722", preview ? L"预览" : L"高清");
+        m.add(raw, RawPreview, L"预览", L"", L"默认", preview);
+        m.add(raw, RawHighQuality, L"高清", L"", L"", !preview);
         m.add(root, SetDefaults, L"重置默认打开方式…", L"\uE713");
         m.add(root, Full, full ? L"退出全屏" : L"全屏", full ? L"\uE73F" : L"\uE740", L"F11");
         if (!full) {
@@ -986,31 +998,31 @@ struct App {
             return;
         const auto path = files[index].path;
         deleting = true;
-        std::error_code ec;
-        auto stamp = fs::last_write_time(path, ec);
+        auto stamp = pic->stamp;
         bool confirmed =
             confirmDelete ? confirmDelete(win, path) : RecycleDialog(win, colors, path).show(win);
         if (!confirmed) {
             deleting = false;
             return;
         }
-        bool unchanged = !ec && fs::last_write_time(path, ec) == stamp && !ec;
-        if (!unchanged || files.empty() || !same(files[index].path, path) || !recycleFile(win, path)) {
+        bool unchanged = stamp && pic && pic->stamp == stamp && !loading && !browsingArchive &&
+                         index < files.size() && same(files[index].path, path) && fileStamp(path) == stamp;
+        if (!unchanged || !recycleFile(win, path, *stamp)) {
             if (reportDeleteFailure)
                 reportDeleteFailure(win);
             else
-                RecycleDialog(win, colors, path, true).show(win);
+                RecycleDialog(win, colors, path, unchanged ? RecycleDialog::cannotRecycle
+                                                          : RecycleDialog::fileChanged).show(win);
             deleting = false;
             return;
         }
         deleting = false;
-        scanStop.request_stop();
-        ++generation;
+        scanner.cancel();
         loader.trim();
         files.erase(files.begin() + index);
         // Keep the old frame until its replacement is ready. It no longer
         // belongs to any list entry, even if the next file has the same index.
-        displayedIndex = removedFrame;
+        displayedIndex = detachedFrame;
         if (index && index == files.size())
             --index;
         wheelRemainder = 0;
@@ -1020,7 +1032,37 @@ struct App {
             loading = false;
         }
     }
+    static RawMode readRawMode(const Path &ini) {
+        return GetPrivateProfileIntW(L"View", L"RawHighQuality", 0, ini.c_str()) == 1
+                   ? RawMode::HighQuality : RawMode::Preview;
+    }
+    void setRawMode(RawMode mode) {
+        if (mode == rawMode)
+            return;
+        rawMode = mode;
+        if (!preferences.empty())
+            WritePrivateProfileStringW(L"View", L"RawHighQuality", mode == RawMode::HighQuality ? L"1" : L"0",
+                                       preferences.c_str());
+        if (files.empty())
+            return;
+        bool rawTarget = cameraRaw(files[index].path);
+        bool sameView = pic && (displayedIndex == index || reloadingRaw);
+        if (pic && (rawTarget || pic->rawSource != Image::RawSource::None))
+            displayedIndex = detachedFrame;
+        if (rawTarget) {
+            int direction = browseDirection;
+            request();
+            reloadingRaw = sameView;
+            browseDirection = direction;
+            redraw();
+        } else {
+            // A non-RAW can have a RAW neighbour already decoding.
+            preloadNext();
+        }
+    }
     void action(Action a) {
+        if (a == RawPreview || a == RawHighQuality)
+            return setRawMode(a == RawPreview ? RawMode::Preview : RawMode::HighQuality);
         if (a == TogglePreload) {
             preload = !preload;
             if (!preferences.empty())
@@ -1084,12 +1126,13 @@ struct App {
             return;
         if (a == Prev || a == Next)
             return navigate(a == Prev ? -1 : 1);
-        if (loading && pic && displayedIndex == removedFrame)
+        if (loading && pic && displayedIndex == detachedFrame)
             return;
-        auto path = files[loading && pic ? displayedIndex : index].diskPath();
+        size_t selected = loading && pic ? displayedIndex : index;
+        auto path = files[selected].diskPath();
         switch (a) {
         case Refresh:
-            open(path);
+            open(path, selected);
             return;
         case Locate: {
             auto pidl = ILCreateFromPath(path.c_str());
@@ -1138,6 +1181,8 @@ struct App {
         case FitWidth:
         case FitHeight:
         case Actual:
+            if (W <= 0 || bottom() <= 0)
+                return;
             fit = false;
             dx = dy = 0;
             z = a == Actual ? 1 : a == FitWidth ? W / iw() : bottom() / ih();
@@ -1184,6 +1229,12 @@ struct App {
                     return i;
             }
             return -1;
+        }
+        if (pic && hasInfo() && (!loading || reloadingRaw) && !infoLayout.badge.empty() &&
+            infoLayout.available == W / dpi && infoLayout.mode == infoMode) {
+            auto r = infoLayout.badgeRect(bottom() / dpi);
+            if (x >= r.left * dpi && x < r.right * dpi && y >= r.top * dpi && y < r.bottom * dpi)
+                return rawBadgeHit;
         }
         if (!imageOnly())
             for (int i = 0; i < buttonCount; i++) {
@@ -1262,7 +1313,14 @@ struct App {
             }
             g.dc->SetTransform(base);
         }
-        if (hover >= 0) {
+        if (hover == rawBadgeHit && hasInfo() && !infoLayout.badge.empty()) {
+            auto r = infoLayout.badgeRect(b);
+            float x = std::clamp((r.left + r.right) / 2, 92.f, std::max(92.f, w - 92));
+            auto tip = RectF(x - 88, b - 43, x + 88, b - 9);
+            g.rect(tip, colors.hover, 9);
+            g.label(rawMode == RawMode::Preview ? L"所有 RAW 切换为高清" : L"所有 RAW 切换为预览",
+                    tip, colors.text, g.body.Get());
+        } else if (hover >= 0) {
             auto r = button(hover);
             float x = std::clamp((r.left + r.right) / 2, 84.f, std::max(84.f, w - 84));
             auto tip = RectF(x - 79, b - 43, x + 79, b - 9);
@@ -1279,14 +1337,27 @@ struct App {
         bool partial = dirty && !fullPaint && g.compact && pic && g.bitmap && !imageOnly() &&
                        dirty->top >= controlsRect().top && g.width == UINT(W) && g.height == UINT(H);
         fullPaint = false;
-        bool useGpu = W * H > 2600000;
+        // Avoid destroying and recreating both devices on every resize tick
+        // near the switching threshold.
+        bool useGpu = W * H > (g.gpuRequested ? 2300000 : 2600000);
         if (g.dc && useGpu != g.gpuRequested) {
             schedule({});
             g = Graphics{};
         }
-        if (!g.dc)
-            g.init(win, UINT(W), UINT(H), useGpu);
-        g.resize(UINT(W), UINT(H));
+        try {
+            if (!g.dc)
+                g.init(win, UINT(W), UINT(H), useGpu);
+            g.resize(UINT(W), UINT(H));
+        } catch (HRESULT) {
+            if (!useGpu)
+                throw;
+            schedule({});
+            g = Graphics{};
+            g.init(win, UINT(W), UINT(H), false);
+            g.resize(UINT(W), UINT(H));
+            g.gpuRequested = true; // Keep this fallback until the size class changes.
+            partial = false;
+        }
         auto dc = g.dc.Get();
         bool tooLarge = pic && std::max(pic->width, pic->height) > dc->GetMaximumBitmapSize();
         if (pic && !g.bitmap && !tooLarge)
@@ -1313,6 +1384,8 @@ struct App {
             auto dest = RectF(float(area.x), float(area.y), float(area.x + area.w), float(area.y + area.h));
             float scale = sharp ? z * area.step : z / pic->previewScale();
             auto image = sharp ? g.detail.Get() : g.bitmap.Get();
+            if ((sharp ? tile : pic)->hasTransparency && z > 0)
+                g.drawCheckerboard(dest, std::round(10.f * dpi) / z);
             if (g.accelerated && scale < 1)
                 g.accelerated->DrawBitmap(image, &dest, 1.f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
                                           nullptr);
@@ -1334,9 +1407,11 @@ struct App {
             g.rect(tip, colors.panel, 18);
             g.label(message, tip, colors.text, g.body.Get());
         } else if (!borderless() && boundaryUntil > GetTickCount64()) {
-            auto tip = RectF(w / 2 - 62, 18, w / 2 + 62, 54);
+            float half = detailNotice.empty() ? 62.f : 155.f;
+            auto tip = RectF(w / 2 - half, 18, w / 2 + half, 54);
             g.rect(tip, colors.panel, 18);
-            g.label(index == 0 ? L"已到第一张" : L"已到最后一张", tip, colors.text, g.body.Get());
+            g.label(detailNotice.empty() ? (index == 0 ? L"已到第一张" : L"已到最后一张") : detailNotice,
+                    tip, colors.text, g.body.Get());
         }
         drawCaption([&](RECT r, LPCWSTR symbol, float iconSize, UINT bg, UINT fg) {
             dc->SetTransform(Matrix3x2F::Identity());
@@ -1376,6 +1451,7 @@ struct App {
             if (GetModuleFileName(nullptr, exe, 32768)) {
                 preferences = Path(exe).replace_extension(L".ini");
                 preload = GetPrivateProfileIntW(L"View", L"Preload", 1, preferences.c_str()) != 0;
+                rawMode = readRawMode(preferences);
                 auto step = GetPrivateProfileIntW(L"View", L"WheelZoomPercent", 25, preferences.c_str());
                 if (std::find(std::begin(wheelSteps), std::end(wheelSteps), step) != std::end(wheelSteps))
                     wheelStep = step;
@@ -1399,8 +1475,8 @@ struct App {
             return 0;
         }
         case listed: {
-            std::lock_guard guard(scanMutex);
-            if (wp != generation)
+            List found;
+            if (!scanner.take(UINT(wp), found))
                 return 0;
             if (files.empty()) {
                 if (found.empty()) {
@@ -1413,6 +1489,17 @@ struct App {
                 } else {
                     files = std::move(found);
                     index = 0;
+                    if (browsingArchive && !refreshMember.empty()) {
+                        for (size_t i = 0; i < files.size(); ++i) {
+                            if (files[i].path == refreshMember) {
+                                index = i;
+                                if (!refreshOccurrence)
+                                    break;
+                                --refreshOccurrence;
+                            }
+                        }
+                        refreshMember.clear();
+                    }
                     request();
                 }
             } else {
@@ -1432,20 +1519,41 @@ struct App {
         }
         case loaded: {
             HRESULT hr;
-            if (loader.take(UINT(wp), pic, hr, preload && displayedIndex != removedFrame && !IsIconic(win))) {
+            float oldWidth = reloadingRaw && pic ? iw() * z : 0;
+            float oldHeight = reloadingRaw && pic ? ih() * z : 0;
+            auto oldSource = pic ? pic->rawSource : Image::RawSource::None;
+            if (loader.take(UINT(wp), pic, hr, preload && displayedIndex != detachedFrame && !IsIconic(win))) {
                 loading = false;
-                resetView();
+                bool preserve = pic && oldWidth > 0 && oldHeight > 0;
+                reloadingRaw = false;
+                resetView(preserve);
+                if (preserve && !fit) {
+                    // Keep the same relative view when preview and RAW resolutions differ.
+                    z = std::clamp(oldWidth / iw(), .001f, 128.f);
+                    dx *= iw() * z / oldWidth;
+                    dy *= ih() * z / oldHeight;
+                }
                 displayedIndex = index;
                 title();
-                if (showBoundary) {
+                if (preserve && pic->rawSource == oldSource) {
+                    bool preview = pic->rawSource == Image::RawSource::EmbeddedPreview;
+                    if (rawMode == RawMode::Preview)
+                        detailNotice = preview ? L"RAW 加载方式已设为预览" : L"此图无可用预览，已显示 RAW";
+                    else
+                        detailNotice = preview ? L"此图无法解码 RAW，已显示预览" : L"RAW 加载方式已设为高清";
+                    boundaryUntil = GetTickCount64() + 2000;
+                    SetTimer(win, 4, 2000, nullptr);
+                } else if (showBoundary) {
                     boundaryUntil = GetTickCount64() + 1200;
                     SetTimer(win, 4, 1200, nullptr);
                 }
                 if (IsIconic(win))
                     loader.trim();
+                trimArchiveData(files[index], pic && !IsIconic(win));
                 KillTimer(win, 3);
                 message = pic                   ? L""
                           : hr == E_OUTOFMEMORY ? L"图片或动画超出解码内存限制"
+                          : hr == HRESULT_FROM_WIN32(ERROR_FILE_INVALID) ? L"加载时文件已更改，请按 F5 重新加载"
                           : browsingArchive && hr == E_ACCESSDENIED ? L"暂不支持加密图片"
                           : cameraRaw(files[index].path) ? L"无法读取 RAW，请检查文件或安装 RAW 图像扩展"
                                                 : L"无法打开图片，请检查文件或系统解码器";
@@ -1462,16 +1570,22 @@ struct App {
             Picture result;
             if (!detailLoader.take(UINT(wp), result, hr))
                 return 0;
-            if (pic && pic->animationPreview) {
+            if (!pic || loading)
+                return 0;
+            if (!result && hr != E_ABORT) {
+                detailNotice = hr == HRESULT_FROM_WIN32(ERROR_FILE_INVALID) ? L"文件已更改，请按 F5 重新加载"
+                               : pic->animationPreview ? L"动画加载失败，仅显示首帧"
+                                                       : L"无法加载高清细节，保留当前预览";
+                boundaryUntil = GetTickCount64() + 2500;
+                SetTimer(win, 4, 2500, nullptr);
+                redraw();
+            } else if (pic->animationPreview) {
                 if (result && !result->area.w) {
                     result->metadata = pic->metadata;
                     pic = std::move(result);
                     g.bitmap.Reset();
                     schedule({});
                     timer();
-                } else {
-                    pic->animationPreview = false;
-                    message = L"动画加载失败，仅显示首帧";
                 }
                 redraw();
             } else if (result && result->area == wanted) {
@@ -1526,10 +1640,10 @@ struct App {
             if (wp == 2) {
                 KillTimer(win, 2);
                 if (!loading && pic && wanted.w)
-                    detailLoader.request(win, files[index], wanted);
+                    detailLoader.request(win, files[index], rawMode, wanted, {}, false, pic);
                 return 0;
             }
-            if (!loading && pic && !paused && pic->frames.size() > 1) {
+            if (wp == 1 && !loading && pic && !paused && pic->frames.size() > 1) {
                 frame = (frame + 1) % UINT(pic->frames.size());
                 if (g.bitmap && FAILED(g.bitmap->CopyFromMemory(nullptr, pic->frames[frame].pixels.data(),
                                                                 pic->width * 4)))
@@ -1609,6 +1723,8 @@ struct App {
                 welcomeMark.clear();
                 schedule({});
                 loader.trim();
+                if (browsingArchive && !files.empty())
+                    trimArchiveData(files[index], false);
                 g = Graphics{};
                 KillTimer(win, 1);
                 return 0;
@@ -1666,7 +1782,7 @@ struct App {
             return 0;
         }
         case WM_LBUTTONDBLCLK:
-            if (captionHit(p) >= 0)
+            if (captionHit(p) >= 0 || hit(float(p.x), float(p.y)) == rawBadgeHit)
                 return 0;
             if (p.y < bottom()) {
                 if (pic)
@@ -1682,7 +1798,9 @@ struct App {
                 return 0;
             }
             int i = hit(float(p.x), float(p.y));
-            if (i >= 0)
+            if (i == rawBadgeHit)
+                action(rawMode == RawMode::Preview ? RawHighQuality : RawPreview);
+            else if (i >= 0)
                 action(files.empty() ? (i == 1 ? OpenFolder : Open) : buttons[i].action);
             else if (borderless() && !full && (fit || !pic || (wp & MK_SHIFT))) {
                 ClientToScreen(win, &p);
@@ -1722,7 +1840,7 @@ struct App {
             // Choose the hand before DefWindowProc restores the class arrow.
             POINT cursor{};
             if (LOWORD(lp) == HTCLIENT && GetCursorPos(&cursor) && ScreenToClient(win, &cursor) &&
-                hit(float(cursor.x), float(cursor.y)) >= 0) {
+                hit(float(cursor.x), float(cursor.y)) != -1) {
                 SetCursor(LoadCursor(nullptr, IDC_HAND));
                 return TRUE;
             }
@@ -1801,7 +1919,8 @@ struct App {
                 break;
             case VK_F11:
             case VK_RETURN:
-                fullscreen();
+                if (!(lp & (1LL << 30)))
+                    fullscreen();
                 break;
             case VK_LEFT:
             case VK_PRIOR:
@@ -1872,6 +1991,9 @@ struct App {
                 saveWindowState();
             break;
         case WM_DESTROY:
+            scanner.cancel();
+            loader.clear(true);
+            detailLoader.clear(true);
             PostQuitMessage(0);
             return 0;
         }

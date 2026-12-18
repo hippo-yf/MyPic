@@ -229,7 +229,8 @@ static bool popupTest(App &app, const Path &path) {
             if (!GetMenuItemInfo(m.root, i, TRUE, &mi) || !mi.dwItemData || !(mi.fType & MFT_OWNERDRAW))
                 return false;
             if (mi.hSubMenu) {
-                if (GetMenuItemCount(mi.hSubMenu) < 3)
+                bool raw = GetMenuItemID(mi.hSubMenu, 0) == RawPreview;
+                if (raw ? GetMenuItemCount(mi.hSubMenu) != 2 : GetMenuItemCount(mi.hSubMenu) < 3)
                     return false;
                 ++branches;
             }
@@ -238,9 +239,9 @@ static bool popupTest(App &app, const Path &path) {
             m.draw(dc, {0, y, 264, y + height}, row, i == 1);
             y += height;
         }
-        if (branches != 6)
+        if (branches != 7)
             return false;
-        for (bool failure : {false, true}) {
+        for (LPCWSTR failure : {LPCWSTR{}, RecycleDialog::cannotRecycle, RecycleDialog::fileChanged}) {
             RecycleDialog prompt(owner, app.colors, path, failure);
             auto dlg = CreateDialogParam(GetModuleHandle(nullptr), MAKEINTRESOURCE(IDD_RECYCLE), owner,
                                          RecycleDialog::proc, reinterpret_cast<LPARAM>(&prompt));
@@ -314,7 +315,7 @@ static ULONGLONG cpuUs() {
 }
 static bool zoomCheck(App &app, const ImageFile &file) {
     app.resetView();
-    app.pic = decode(file, {}, {}, {640, 480});
+    app.pic = decode(file, {}, {}, {640, 480}, false, nullptr, app.rawMode);
     app.adapt();
     auto &pic = *app.pic;
     auto anchor = app.view().TransformPoint(Point2F(.36f * pic.sourceWidth(), .63f * pic.sourceHeight()));
@@ -335,9 +336,12 @@ static bool zoomCheck(App &app, const ImageFile &file) {
     auto box = app.visible();
     if (!box.w || box.step != 1)
         return false;
-    auto tile = decode(file, {}, box);
-    if (tile->area != box || tile->orientation != pic.orientation)
+    auto tile = decode(file, {}, box, {}, false, &pic, app.rawMode);
+    if (tile->area != box || tile->orientation != pic.orientation ||
+        tile->rawSource != pic.rawSource || tile->jpegOffset != pic.jpegOffset)
         return false;
+    if (pic.rawSource == Image::RawSource::EmbeddedPreview)
+        std::cout << " embedded JPEG at " << pic.jpegOffset;
     // Average source pixels covering each preview pixel inside the visible crop.
     double error = 0;
     unsigned count = 0;
@@ -369,13 +373,122 @@ static bool zoomCheck(App &app, const ImageFile &file) {
     return error / count < 5;
 }
 
+// Render through the normal paint path into an offscreen bitmap, so that
+// desktop colors, other windows and the monitor profile cannot affect the test.
+static bool transparencyTest() {
+    constexpr UINT side = 320;
+    App app;
+    app.full = true;
+    app.fit = false;
+    app.W = app.H = side;
+    app.g.width = app.g.height = side;
+    app.pic = decode(L"artwork/viewer.png", {});
+    if (!app.pic->hasTransparency || decode(L"artwork/screenshot.png", {})->hasTransparency)
+        return false;
+    ComPtr<IWICImagingFactory> wic;
+    ComPtr<IWICBitmap> target;
+    ComPtr<ID2D1Factory> factory;
+    check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)));
+    check(wic->CreateBitmap(side, side, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &target));
+    check(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf()));
+    auto props = RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
+    check(factory->CreateWicBitmapRenderTarget(target.Get(), props, &app.g.dc));
+    Bytes output(side * side * 4);
+    auto draw = [&] {
+        app.paint();
+        check(target->CopyPixels(nullptr, side * 4, UINT(output.size()), output.data()));
+    };
+    // Check transparent, partly covered and opaque pixels, plus the outer margin.
+    for (int turn : {0, 1}) {
+        app.turns = turn;
+        app.mx = turn ? -1.f : 1.f;
+        app.dpi = turn ? 1.5f : 1.f;
+        UINT cell = turn ? 15 : 10;
+        draw();
+        auto inverse = app.view();
+        if (!inverse.Invert())
+            return false;
+        unsigned partial = 0;
+        for (UINT y = 0; y < side; ++y)
+            for (UINT x = 0; x < side; ++x) {
+                auto p = inverse.TransformPoint(Point2F(x + .5f, y + .5f));
+                auto dst = &output[(y * side + x) * 4];
+                if (p.x < 0 || p.y < 0 || p.x >= app.pic->width || p.y >= app.pic->height) {
+                    if (dst[0] || dst[1] || dst[2])
+                        return false;
+                    continue;
+                }
+                auto src = &app.pic->frames[0].pixels[(UINT(p.y) * app.pic->width + UINT(p.x)) * 4];
+                int bg = (UINT(p.x) / cell + UINT(p.y) / cell) % 2 ? 230 : 255;
+                partial += src[3] > 0 && src[3] < 255;
+                for (int c = 0; c < 3; ++c)
+                    if (std::abs(dst[c] - src[c] - (bg * (255 - src[3]) + 127) / 255) > 1)
+                        return false;
+            }
+        if (!partial)
+            return false;
+    }
+    // At 2x zoom the icon starts at (0, 0). A tile starting at x=13 must
+    // retain the same ten-pixel pattern along the transparent top edge.
+    app.turns = 0;
+    app.mx = app.dpi = 1;
+    app.z = 2;
+    app.dx = app.dy = 96;
+    app.loading = true; // Keep the manually supplied detail tile.
+    app.wanted = {13, 2, 147, 158, 1};
+    app.tile = decode(L"artwork/viewer.png", {}, app.wanted);
+    draw();
+    for (UINT x = 28; x < 318; ++x)
+        if (output[(8 * side + x) * 4] != (x / 10 % 2 ? 230 : 255))
+            return false;
+    std::cout << "Transparency, alpha blending, image bounds, DPI, rotation and zoom tile PASS" << std::endl;
+    return true;
+}
+
 int wmain(int argc, wchar_t **argv) {
-    bool zoomTest = argc == 3 && wstring(argv[1]) == L"--zoom-check";
+    if (argc == 2 && wstring(argv[1]) == L"--transparency") {
+        Apartment com;
+        return transparencyTest() ? 0 : 176;
+    }
+    if (argc == 3 && wstring(argv[1]) == L"--cover-check") {
+        Apartment com;
+        auto start = std::chrono::steady_clock::now();
+        auto cover = decode(argv[2], {}, {}, {640, 480}, true);
+        auto elapsed = std::chrono::steady_clock::now() - start;
+        PROCESS_MEMORY_COUNTERS counters{};
+        GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters));
+        std::cout << "Cover " << cover->width << "x" << cover->height << " in "
+                  << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()
+                  << " ms, peak working set " << counters.PeakWorkingSetSize / 1024 << " KiB" << std::endl;
+        if (!cover->animationPreview || cover->frames.size() != 1 || cover->size() > 640 * 480 * 4)
+            return 161;
+        auto full = decode(argv[2], {});
+        if (full->frames.size() < 2 || full->width != cover->sourceWidth() || full->height != cover->sourceHeight())
+            return 162;
+        // Compare the fitted cover against corresponding first-frame samples.
+        double diff = 0;
+        bool transparent = false;
+        for (UINT y = 0; y < cover->height; ++y)
+            for (UINT x = 0; x < cover->width; ++x) {
+                auto sx = UINT((x + .5) * full->width / cover->width);
+                auto sy = UINT((y + .5) * full->height / cover->height);
+                transparent |= cover->frames.front().pixels[(y * cover->width + x) * 4 + 3] != 255;
+                for (UINT c = 0; c < 4; ++c)
+                    diff += std::abs(cover->frames.front().pixels[(y * cover->width + x) * 4 + c] -
+                                     full->frames.front().pixels[(sy * full->width + sx) * 4 + c]);
+            }
+        if (cover->hasTransparency != transparent || (transparent && !full->hasTransparency))
+            return 177;
+        return diff / cover->size() < 3 ? 0 : 163;
+    }
+    bool zoomTest = argc == 3 && (wstring(argv[1]) == L"--zoom-check" || wstring(argv[1]) == L"--zoom-check-hd");
     bool rawWheel = argc == 3 && wstring(argv[1]) == L"--raw-wheel";
-    bool preloadTest = argc == 3 && wstring(argv[1]) == L"--preload-check";
+    bool rawModeTest = argc == 3 && wstring(argv[1]) == L"--raw-mode";
+    bool preloadTest = argc == 3 && (wstring(argv[1]) == L"--preload-check" || wstring(argv[1]) == L"--preload-check-hd");
     bool archiveError = argc == 3 && wstring(argv[1]) == L"--archive-error";
     bool archiveTest = archiveError || (argc == 3 && wstring(argv[1]) == L"--archive-check");
-    if (!preloadTest && !rawWheel && !zoomTest && !archiveTest && argc != 2 &&
+    if (!preloadTest && !rawWheel && !rawModeTest && !zoomTest && !archiveTest && argc != 2 &&
         !(argc == 3 && fs::is_regular_file(argv[1]) && fs::is_regular_file(argv[2])))
         return 1;
     if (wstring(argv[1]) == L"--focus-test" || wstring(argv[1]) == L"--window-state")
@@ -398,6 +511,8 @@ int wmain(int argc, wchar_t **argv) {
     RECT client{};
     GetClientRect(hwnd, &client);
     SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(client.right, client.bottom));
+    if (preloadTest || zoomTest)
+        app.rawMode = wstring(argv[1]).ends_with(L"-hd") ? RawMode::HighQuality : RawMode::Preview;
     if (zoomTest) {
         auto files = isArchive(argv[2]) ? archiveImages(argv[2], {}) : folderImages(argv[2], {});
         bool ok = !files.empty();
@@ -416,6 +531,23 @@ int wmain(int argc, wchar_t **argv) {
         return ok ? 0 : 127;
     }
     if (wstring(argv[1]) == L"--window-state") {
+        MONITORINFO monitor{sizeof(monitor)};
+        GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor);
+        auto work = monitor.rcWork;
+        LONG testW = (work.right - work.left) * 2 / 3, testH = (work.bottom - work.top) * 2 / 3;
+        SetWindowPos(hwnd, nullptr, (work.left + work.right - testW) / 2, (work.top + work.bottom - testH) / 2,
+                     testW, testH, SWP_NOZORDER | SWP_NOACTIVATE);
+        RECT initial{}, finalRect{};
+        GetWindowRect(hwnd, &initial);
+        for (int i = 0; i < 8; ++i) {
+            app.resizeCentered(testW - 1, testH - 1);
+            app.resizeCentered(testW, testH);
+        }
+        GetWindowRect(hwnd, &finalRect);
+        std::cout << "Center drift " << finalRect.left - initial.left << "," << finalRect.top - initial.top
+                  << std::endl;
+        if (!EqualRect(&initial, &finalRect))
+            return 164;
         for (float dpi : {1.f, 1.25f, 1.5f, 2.f}) {
             App layout;
             layout.dpi = dpi;
@@ -704,6 +836,71 @@ int wmain(int argc, wchar_t **argv) {
         }
         return true;
     };
+    if (wstring(argv[1]) == L"--changes") {
+        // All replacements happen in a new, private fixture directory.
+        auto dir = app.preferences.parent_path() / (L"changes-" + std::to_wstring(GetCurrentProcessId()));
+        if (!fs::create_directory(dir))
+            return 167;
+        auto a = dir / "a.png", b = dir / "b.png";
+        fs::copy_file(L"artwork/screenshot.png", a);
+        fs::copy_file(a, b);
+        static auto replaceFile = [](const Path &path) {
+            auto time = fs::last_write_time(path);
+            Path backup = path.wstring() + L".old";
+            fs::rename(path, backup);
+            fs::copy_file(backup, path);
+            fs::last_write_time(path, time);
+        };
+        app.preload = true;
+        for (int i = 0; i < 60; ++i)
+            app.open(i % 2 ? dir : Path{L"artwork"});
+        if (!wait([&] { return !app.loading && app.pic && app.files.size() == 2 &&
+                               app.loader.hasPreview(app.files[1], app.previewBounds()); }) ||
+            app.files[0].path != a || app.files[1].path != b)
+            return 168;
+        replaceFile(b);
+        auto hits = app.loader.cacheHits.load();
+        app.action(Next);
+        if (!wait([&] { return !app.loading; }) || !app.pic || app.pic->stamp != fileStamp(b) ||
+            app.loader.cacheHits != hits)
+            return 169;
+        app.action(Prev);
+        if (!wait([&] { return !app.loading; }) || !app.pic || app.loader.cacheHits != hits + 1)
+            return 170;
+        replaceFile(a);
+        app.action(Actual);
+        app.paint();
+        if (!wait([&] { return !app.detailNotice.empty(); }) || app.tile)
+            return 171;
+        static bool refused = false;
+        app.reportDeleteFailure = [](HWND) { refused = true; };
+        app.confirmDelete = [](HWND, const Path &) { return true; };
+        app.action(Recycle);
+        if (!refused || !fs::exists(a))
+            return 172;
+        app.action(Refresh);
+        if (!wait([&] { return !app.loading && app.files.size() == 2; }) || !app.pic ||
+            app.pic->stamp != fileStamp(a) || !app.detailNotice.empty())
+            return 173;
+        // Replace a second time while the modal confirmation is open.
+        fs::remove(a.wstring() + L".old");
+        refused = false;
+        app.confirmDelete = [](HWND, const Path &path) {
+            replaceFile(path);
+            return true;
+        };
+        app.action(Recycle);
+        if (!refused || !fs::exists(a) || app.pic->stamp == fileStamp(a))
+            return 175;
+        DestroyWindow(hwnd);
+        for (auto &path : {a, b}) {
+            fs::remove(path);
+            fs::remove(path.wstring() + L".old");
+        }
+        fs::remove(dir);
+        std::cout << "Rapid opens, replacement, cache invalidation, zoom, deletion guard and refresh PASS" << std::endl;
+        return 0;
+    }
     if (preloadTest) {
         app.preload = true;
         app.open(argv[2]);
@@ -711,9 +908,11 @@ int wmain(int argc, wchar_t **argv) {
             return 150;
         auto starts = app.loader.decodeStarts.load();
         for (size_t i = 0; i < app.files.size(); ++i) {
+            auto previous = app.index;
+            bool largeAnimation = app.pic->frames.size() > 1 && app.pic->size() > previewBudget;
             auto target = app.wrapped(1);
             std::cout << app.files[target].path.extension().string() << std::flush;
-            if (!wait([&] { return app.loader.hasPreview(app.files[target], app.previewBounds()); }) ||
+            if (!wait([&] { return app.loader.hasPreview(app.files[target], app.previewBounds(), app.rawMode); }) ||
                 app.loader.prefetchedBytes() > 2 * previewBudget)
                 return 151;
             auto hits = app.loader.cacheHits.load();
@@ -722,6 +921,8 @@ int wmain(int argc, wchar_t **argv) {
                 app.loader.cacheHits != hits + 1 || app.loader.decodeStarts != starts ||
                 app.pic->size() > previewBudget)
                 return 152;
+            if (i && largeAnimation && !app.loader.hasPreview(app.files[previous], app.previewBounds()))
+                return 174;
             app.paint();
             if (app.pic->animationPreview) {
                 std::cout << " cover" << std::flush;
@@ -731,9 +932,115 @@ int wmain(int argc, wchar_t **argv) {
             }
             if (app.pic->frames.size() > 1 && !wait([&] { return app.frame > 0; }))
                 return 154;
+            if (app.pic->hasTransparency) {
+                if (!app.g.checker)
+                    return 178;
+                std::cout << " alpha";
+            }
+            if (cameraRaw(app.files[target].path))
+                std::cout << (app.pic->rawSource == Image::RawSource::Decoded ? " RAW" : " preview");
             std::cout << " frames " << app.pic->frames.size() << " PASS" << std::endl;
         }
         DestroyWindow(hwnd);
+        return 0;
+    }
+    if (rawModeTest) {
+        using Source = Image::RawSource;
+        app.preferences = app.preferences.parent_path() /
+                          (L"raw-mode-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
+        if (fs::exists(app.preferences) || App::readRawMode(app.preferences) != RawMode::Preview)
+            return 179;
+        app.rawMode = App::readRawMode(app.preferences);
+        app.preload = true;
+        app.browsingArchive = isArchive(argv[2]);
+        auto files = app.browsingArchive ? archiveImages(argv[2], {}) : folderImages(argv[2], {});
+        std::erase_if(files, [](const ImageFile &f) { return !cameraRaw(f.path); });
+        if (files.size() < 2)
+            return 180;
+        app.files = {files[0], files[1]};
+        auto ready = [&](RawMode mode) {
+            auto source = mode == RawMode::Preview ? Source::EmbeddedPreview : Source::Decoded;
+            if (!wait([&] {
+                return !app.loading && app.pic && app.displayedIndex == app.index &&
+                       (!app.preload || app.loader.hasPreview(app.files[app.wrapped(1)], app.previewBounds(), mode));
+            }) || app.rawMode != mode || app.pic->rawSource != source || App::readRawMode(app.preferences) != mode)
+                return false;
+            app.paint();
+            ActionsMenu menu(app.colors, 96);
+            app.populateMenu(menu);
+            auto checked = [&](Action a) { return (GetMenuState(menu.root, a, MF_BYCOMMAND) & MF_CHECKED) != 0; };
+            bool preview = mode == RawMode::Preview;
+            return checked(RawPreview) == preview && checked(RawHighQuality) != preview &&
+                   app.infoLayout.badge == (preview ? L"预览" : L"RAW");
+        };
+        auto clickBadge = [&] {
+            auto r = app.infoLayout.badgeRect(app.bottom() / app.dpi);
+            LPARAM pt = MAKELPARAM(int((r.left + r.right) * app.dpi / 2), int((r.top + r.bottom) * app.dpi / 2));
+            SendMessage(hwnd, WM_MOUSEMOVE, 0, pt);
+            auto old = app.pic;
+            if (app.hover != App::rawBadgeHit)
+                return false;
+            app.paint();
+            SendMessage(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, pt);
+            SendMessage(hwnd, WM_LBUTTONUP, 0, pt);
+            return app.loading && app.pic == old && !app.drag;
+        };
+        auto nextCached = [&](RawMode mode) {
+            auto hits = app.loader.cacheHits.load();
+            auto starts = app.loader.decodeStarts.load();
+            app.action(Next);
+            return ready(mode) && app.loader.cacheHits == hits + 1 && app.loader.decodeStarts == starts;
+        };
+        app.request();
+        if (!ready(RawMode::Preview))
+            return 181;
+        app.action(Actual);
+        app.action(Right);
+        app.dx = 32;
+        app.dy = -12;
+        float viewWidth = app.iw() * app.z;
+        if (!clickBadge() || !ready(RawMode::HighQuality) || app.fit || app.turns != 1 ||
+            std::abs(app.iw() * app.z - viewWidth) > .1f || std::abs(app.dx - 32) > .1f)
+            return 182;
+        if (!nextCached(RawMode::HighQuality))
+            return 183;
+        app.action(InfoBasic);
+        app.dpi = 1.5f;
+        SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(260, 490));
+        app.paint();
+        if (app.infoLayout.second.empty() || !clickBadge() || !ready(RawMode::Preview) ||
+            !nextCached(RawMode::Preview))
+            return 184;
+        app.action(RawHighQuality);
+        app.action(RawPreview);
+        app.action(RawHighQuality);
+        if (!ready(RawMode::HighQuality) || !nextCached(RawMode::HighQuality))
+            return 185;
+        app.action(TogglePreload);
+        app.action(RawPreview);
+        if (!ready(RawMode::Preview) || app.loader.prefetchedBytes())
+            return 186;
+        if (!app.browsingArchive) {
+            // Switching from a normal image should only replace its prefetched RAW.
+            app.open(L"artwork/viewer.png");
+            if (!wait([&] { return !app.loading && app.pic; }))
+                return 187;
+            app.scanner.cancel();
+            app.files = {app.files[app.index], files[0]};
+            app.index = app.displayedIndex = 0;
+            auto still = app.pic;
+            app.action(TogglePreload);
+            if (!wait([&] { return app.loader.hasPreview(files[0], app.previewBounds(), RawMode::Preview); }))
+                return 188;
+            app.action(RawHighQuality);
+            if (app.loading || app.pic != still ||
+                !wait([&] { return app.loader.hasPreview(files[0], app.previewBounds(), RawMode::HighQuality); }) ||
+                !nextCached(RawMode::HighQuality))
+                return 189;
+        }
+        DestroyWindow(hwnd);
+        fs::remove(app.preferences);
+        std::cout << "RAW defaults, persistence, badge, zoom, menu, rapid switches and preload PASS" << std::endl;
         return 0;
     }
     if (rawWheel) {
@@ -853,8 +1160,19 @@ int wmain(int argc, wchar_t **argv) {
         }
         if (app.index || !app.pic)
             return 135;
+        if (app.files.size() > 1) {
+            app.action(Next);
+            if (!wait([&] { return !app.loading; }) || !app.pic)
+                return 165;
+            auto member = app.files[app.index];
+            app.action(Refresh);
+            if (!wait([&] { return !app.loading; }) || !app.pic || app.index != 1 ||
+                app.files[1].path != member.path || app.files[1].entry != member.entry ||
+                app.files[1].archive == member.archive)
+                return 166;
+        }
         DestroyWindow(hwnd);
-        std::cout << "Archive browsing, read-only, wheel cache hits and preload toggle PASS" << std::endl;
+        std::cout << "Archive browsing, read-only, wheel cache hits, preload toggle and refresh PASS" << std::endl;
         return 0;
     }
     if (wstring(argv[1]) == L"--raw-error") {
@@ -893,8 +1211,8 @@ int wmain(int argc, wchar_t **argv) {
         auto painted = GetTickCount64();
         memory("photo");
         if (cameraRaw(argv[1])) {
-            auto preview = decode(argv[1], {}, {}, {480, 320}, true);
-            if (preview->area != app.pic->fittedRegion({480, 320}) ||
+            auto preview = decode(argv[1], {}, {}, {480, 320}, true, nullptr, app.rawMode);
+            if (preview->rawSource != app.pic->rawSource || preview->area != app.pic->fittedRegion({480, 320}) ||
                 preview->size() > 480 * 320 * 4)
                 return 122;
             std::cout << "RAW viewport prefetch PASS" << std::endl;
@@ -903,11 +1221,11 @@ int wmain(int argc, wchar_t **argv) {
             if (w >= 1024 && h >= 1024 && !(w % 4 || h % 4) &&
                 std::max(w, h) <= 32768 && uint64_t(w) * h / 4 <= previewBudget) {
                 SIZE bounds{LONG(preview->displayWidth() / 4), LONG(preview->displayHeight() / 4)};
-                auto fit = decode(argv[1], {}, {}, bounds);
+                auto fit = decode(argv[1], {}, {}, bounds, false, nullptr, app.rawMode);
                 if (fit->width != w / 4 || fit->height != h / 4)
                     return 125;
                 Region box{w / 16 * 4, h / 16 * 4, 512, 512, 4};
-                auto tile = decode(argv[1], {}, box);
+                auto tile = decode(argv[1], {}, box, {}, false, fit.get(), app.rawMode);
                 unsigned diff = 0;
                 for (UINT y = 4; y < 124; ++y)
                     for (UINT x = 4; x < 124; ++x) {
@@ -1010,10 +1328,10 @@ int wmain(int argc, wchar_t **argv) {
                 return 30;
             // Compare interior pixels against a full decode only in this test.
             if (uint64_t(app.pic->sourceWidth()) * app.pic->sourceHeight() <= 25000000) {
-                auto reference =
-                    decode(argv[1], {}, Region{0, 0, app.pic->sourceWidth(), app.pic->sourceHeight(), 1});
+                auto reference = decode(argv[1], {}, Region{0, 0, app.pic->sourceWidth(), app.pic->sourceHeight(), 1},
+                                        {}, false, nullptr, app.rawMode);
                 auto r = app.tile->area;
-                auto crop = decode(argv[1], {}, r);
+                auto crop = decode(argv[1], {}, r, {}, false, app.pic.get(), app.rawMode);
                 for (UINT y = 16; y + 16 < r.h; y += 97)
                     for (UINT x = 16; x + 16 < r.w; x += 101)
                         if (memcmp(&reference->frames[0].pixels[((r.y + y) * reference->width + r.x + x) * 4],
@@ -1204,6 +1522,14 @@ int wmain(int argc, wchar_t **argv) {
         app.paint();
         if (!app.g.accelerated || !app.g.bitmap)
             return 32;
+        auto device = app.g.dc;
+        for (int width : {1590, 1630, 1590}) {
+            SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(width, 1600));
+            app.paint();
+            if (app.g.dc.Get() != device.Get())
+                return 174;
+        }
+        device.Reset();
         SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(900, 650));
         app.paint();
         if (!app.g.compact || !app.g.bitmap)

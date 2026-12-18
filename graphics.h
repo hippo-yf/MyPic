@@ -54,6 +54,7 @@ struct Graphics {
     ComPtr<ID2D1Bitmap1> target;
     ComPtr<ID2D1Bitmap> bitmap;
     ComPtr<ID2D1Bitmap> detail;
+    ComPtr<ID2D1BitmapBrush> checker;
     ComPtr<ID2D1SolidColorBrush> brush;
     ComPtr<IDWriteFactory> fonts;
     ComPtr<IDWriteTextFormat> body, infoSmall, badge, icons;
@@ -166,6 +167,24 @@ struct Graphics {
         accelerated->SetTarget(target.Get());
         width = w;
         height = h;
+    }
+    void drawCheckerboard(D2D1_RECT_F area, float cell) {
+        if (!checker) {
+            constexpr UINT light = 0xffffffff, gray = 0xffe6e6e6;
+            constexpr UINT pattern[] = {light, gray, gray, light};
+            ComPtr<ID2D1Bitmap> tile;
+            auto format = BitmapProperties(PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+            check(dc->CreateBitmap(SizeU(2, 2), pattern, 2 * sizeof(UINT), &format, &tile));
+            auto props = BitmapBrushProperties(D2D1_EXTEND_MODE_WRAP, D2D1_EXTEND_MODE_WRAP,
+                                               D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+            check(dc->CreateBitmapBrush(tile.Get(), &props, nullptr, &checker));
+        }
+        // The brush origin stays at image (0, 0), even for a cropped detail tile.
+        checker->SetTransform(Matrix3x2F::Scale(cell, cell));
+        auto mode = dc->GetAntialiasMode();
+        dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+        dc->FillRectangle(area, checker.Get());
+        dc->SetAntialiasMode(mode);
     }
     void rect(D2D1_RECT_F area, UINT color, float radius = 0) {
         brush->SetColor(ColorF(color));

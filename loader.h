@@ -6,16 +6,18 @@ class Loader {
     struct Entry {
         ImageFile path;
         SIZE bounds{};
-        fs::file_time_type stamp{};
+        RawMode rawMode = RawMode::Preview;
         Picture image;
-        bool matches(const ImageFile &file, SIZE size) const {
-            return sameFile(path, file) && bounds.cx == size.cx && bounds.cy == size.cy;
+        bool matches(const ImageFile &file, SIZE size, RawMode mode) const {
+            return sameFile(path, file) && bounds.cx == size.cx && bounds.cy == size.cy &&
+                   (mode == rawMode || !cameraRaw(path.path));
         }
     };
     std::mutex mutex;
     std::condition_variable_any ready;
     std::stop_source cancel;
     Entry pending, output, displayed, previous, ahead;
+    std::shared_ptr<const Image> reference;
     Region region;
     Clock::time_point notBefore{};
     bool queued = false, speculative = false, validateCache = false;
@@ -42,22 +44,23 @@ class Loader {
                 continue;
             queued = false;
             auto job = pending;
+            auto base = std::move(reference);
             auto area = region;
             auto token = cancel.get_token();
             bool warm = speculative;
             lock.unlock();
 
-            std::error_code ec;
             // Archive members belong to one open reader. Reopening the archive
             // creates a new identity even if the path and timestamps are unchanged.
-            if (!area.w && !job.path.archive)
-                job.stamp = fs::last_write_time(job.path.diskPath(), ec);
-            if (!warm && !area.w && !ec) {
+            auto stamp = job.path.archive ? std::nullopt : fileStamp(job.path.path);
+            bool cacheable = job.path.archive || stamp.has_value();
+            if (!warm && !area.w && cacheable) {
                 std::lock_guard guard(mutex);
                 if (token.stop_requested())
                     continue;
                 for (auto cache : {&ahead, &previous}) {
-                    if (cache->image && cache->matches(job.path, job.bounds) && cache->stamp == job.stamp) {
+                    if (cache->image && cache->matches(job.path, job.bounds, job.rawMode) &&
+                        cache->image->stamp == stamp) {
                         job.image = std::move(cache->image);
 #ifdef MYPIC_TEST
                         ++cacheHits;
@@ -75,9 +78,18 @@ class Loader {
                     else
                         ++prefetchStarts;
 #endif
-                    job.image = decode(job.path, token, area, job.bounds, warm);
+                    if (base && base->stamp && stamp != base->stamp)
+                        throw HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+                    auto image = decode(job.path, token, area, job.bounds, warm, base.get(), job.rawMode);
+                    // A slow decoder may have opened a different file after the first check.
+                    if (stamp && !token.stop_requested() && fileStamp(job.path.path) != stamp)
+                        throw HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+                    image->stamp = stamp;
+                    job.image = std::move(image);
                 } catch (HRESULT failure) {
                     hr = failure;
+                } catch (const std::bad_alloc &) {
+                    hr = E_OUTOFMEMORY;
                 } catch (...) {
                     hr = E_FAIL;
                 }
@@ -86,7 +98,7 @@ class Loader {
             if (token.stop_requested())
                 continue;
             if (warm) {
-                if (job.image && !ec && job.image->size() <= previewBudget)
+                if (job.image && cacheable && job.image->size() <= previewBudget)
                     ahead = std::move(job);
             } else {
                 output = std::move(job);
@@ -95,15 +107,16 @@ class Loader {
             }
         }
     }
-    void enqueue(const ImageFile &path, SIZE bounds, Region area, bool warm, bool burst, bool cached = false) {
+    void enqueue(const ImageFile &path, SIZE bounds, RawMode mode, Region area, bool warm, bool burst,
+                 bool cached = false) {
         // A foreground request for the preview currently decoding can use its
         // result on the next worker iteration without restarting the decoder.
-        if (!(speculative && !warm && !cancel.stop_requested() && pending.matches(path, bounds))) {
+        if (!(speculative && !warm && !cancel.stop_requested() && pending.matches(path, bounds, mode))) {
             cancel.request_stop();
             cancel = std::stop_source{};
         }
         ++serial;
-        pending = {path, bounds};
+        pending = {path, bounds, mode};
         speculative = warm;
         validateCache = cached;
         region = area;
@@ -115,6 +128,7 @@ class Loader {
         ++serial;
         cancel.request_stop();
         queued = false;
+        reference.reset();
         pending = output = {};
         ready.notify_all();
     }
@@ -122,9 +136,10 @@ class Loader {
   public:
 #ifdef MYPIC_TEST
     std::atomic_uint decodeStarts{0}, prefetchStarts{0}, cacheHits{0};
-    bool hasPreview(const ImageFile &file, SIZE bounds) {
+    bool hasPreview(const ImageFile &file, SIZE bounds, RawMode mode = RawMode::Preview) {
         std::lock_guard guard(mutex);
-        return (ahead.image && ahead.matches(file, bounds)) || (previous.image && previous.matches(file, bounds));
+        return (ahead.image && ahead.matches(file, bounds, mode)) ||
+               (previous.image && previous.matches(file, bounds, mode));
     }
     size_t prefetchedBytes() {
         std::lock_guard guard(mutex);
@@ -135,6 +150,7 @@ class Loader {
         std::lock_guard guard(mutex);
         if (speculative)
             cancelPending();
+        displayed.image.reset();
         previous = ahead = {};
     }
     void clear(bool resetDisplay = false) {
@@ -143,18 +159,20 @@ class Loader {
         if (resetDisplay)
             displayed = {};
     }
-    void request(HWND hwnd, const ImageFile &path, Region area = {}, SIZE bounds = {}, bool burst = false) {
+    void request(HWND hwnd, const ImageFile &path, RawMode mode, Region area = {}, SIZE bounds = {},
+                 bool burst = false, const Picture &base = {}) {
         std::lock_guard guard(mutex);
         window = hwnd;
         if (!worker.joinable())
             worker = std::jthread([this](auto stop) { run(stop); });
         output = {};
-        enqueue(path, bounds, area, false, burst);
+        reference = base;
+        enqueue(path, bounds, mode, area, false, burst);
     }
-    bool usePreview(HWND hwnd, const ImageFile &path, SIZE bounds) {
+    bool usePreview(HWND hwnd, const ImageFile &path, SIZE bounds, RawMode mode) {
         std::lock_guard guard(mutex);
         for (auto cache : {&ahead, &previous}) {
-            if (!cache->image || !cache->matches(path, bounds))
+            if (!cache->image || !cache->matches(path, bounds, mode))
                 continue;
             cancelPending();
             if (!path.archive) {
@@ -163,7 +181,7 @@ class Loader {
                 if (!cacheWorker.joinable())
                     cacheWorker = std::jthread([this](auto stop) { run(stop, true); });
                 window = hwnd;
-                enqueue(path, bounds, {}, false, false, true);
+                enqueue(path, bounds, mode, {}, false, false, true);
                 return true;
             }
             speculative = false;
@@ -176,38 +194,43 @@ class Loader {
             return true;
         }
         // Reuse any matching in-flight decode or archive extraction.
-        if (!speculative || cancel.stop_requested() || !pending.matches(path, bounds))
+        if (!speculative || cancel.stop_requested() || !pending.matches(path, bounds, mode))
             return false;
         window = hwnd;
-        enqueue(path, bounds, {}, false, false);
+        enqueue(path, bounds, mode, {}, false, false);
         return true;
     }
-    void prefetch(const ImageFile &path, SIZE bounds) {
+    void prefetch(const ImageFile &path, SIZE bounds, RawMode mode) {
         std::lock_guard guard(mutex);
         if (previous.image && (previous.bounds.cx != bounds.cx || previous.bounds.cy != bounds.cy))
             previous = {};
-        if (ahead.image && ahead.matches(path, bounds))
+        if (ahead.image && ahead.matches(path, bounds, mode))
             return;
         ahead = {};
-        if (previous.image && previous.matches(path, bounds))
+        if (previous.image && previous.matches(path, bounds, mode))
             return;
-        if (speculative && !cancel.stop_requested() && pending.matches(path, bounds))
+        if (speculative && !cancel.stop_requested() && pending.matches(path, bounds, mode))
             return;
-        enqueue(path, bounds, {}, true, false);
+        enqueue(path, bounds, mode, {}, true, false);
     }
     bool take(UINT id, Picture &pic, HRESULT &hr, bool retain = false) {
         std::lock_guard guard(mutex);
         if (serial != id)
             return false;
         previous = {};
-        if (retain && pic && pic->size() <= previewBudget &&
-            (!pic->area.w || pic->area == pic->fittedRegion(output.bounds))) {
+        // A large animation replaces its fitted cover during playback. Keep
+        // only that cover for back navigation, never the full animation.
+        auto back = displayed.image ? std::move(displayed.image) : std::move(pic);
+        if (retain && back && back->size() <= previewBudget &&
+            (!back->area.w || back->area == back->fittedRegion(output.bounds))) {
             previous = std::move(displayed);
             previous.bounds = output.bounds;
-            previous.image = std::move(pic);
+            previous.image = std::move(back);
         }
         pic = std::move(output.image);
         displayed = std::move(output);
+        if (retain && pic && pic->animationPreview)
+            displayed.image = pic;
         hr = error;
         return true;
     }

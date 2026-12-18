@@ -1,4 +1,5 @@
 #pragma once
+#include <deque>
 #include "popups.h"
 
 // Let Windows track submenus, focus, shortcuts and screen edges. Only the

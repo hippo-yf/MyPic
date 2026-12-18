@@ -28,8 +28,10 @@ CreateObjectFn factory() {
         if (!module)
             throw HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
         auto proc = GetProcAddress(module, "CreateObject");
-        if (!proc)
+        if (!proc) {
+            FreeLibrary(module);
             throw E_FAIL;
+        }
         return std::bit_cast<CreateObjectFn>(proc);
     }();
     return create;
@@ -154,7 +156,7 @@ struct Archive {
     Path path;
     ComPtr<Input> input;
     ComPtr<IInArchive> reader;
-    std::mutex mutex;
+    std::mutex readerMutex, cacheMutex;
     UINT cachedIndex{};
     std::shared_ptr<Bytes> cached;
     ~Archive() {
@@ -215,22 +217,42 @@ List archiveImages(const Path &path, std::stop_token stop) {
         remaining -= member.native().size();
         result.emplace_back(std::move(member), a, i);
     }
-    std::stable_sort(result.begin(), result.end(), [](const ImageFile &x, const ImageFile &y) {
+    std::stable_sort(result.begin(), result.end(), [&](const ImageFile &x, const ImageFile &y) {
+        if (stop.stop_requested())
+            throw E_ABORT;
         return StrCmpLogicalW(x.path.c_str(), y.path.c_str()) < 0;
     });
     return result;
 }
 
+void trimArchiveData(const ImageFile &file, bool keepCurrent) {
+    if (!file.archive)
+        return;
+    auto &a = *file.archive;
+    std::lock_guard guard(a.cacheMutex);
+    if (!keepCurrent || a.cachedIndex != file.entry)
+        a.cached.reset();
+}
+
 std::shared_ptr<Bytes> archiveData(const ImageFile &file, std::stop_token stop, bool prefetch) {
     auto &a = *file.archive;
-    // The SDK reader and its seek position are shared by preview and detail workers.
-    std::lock_guard guard(a.mutex);
+    // Zooming the current file can use its bytes even while the SDK is
+    // traversing a solid block on behalf of a speculative read.
+    auto cached = [&]() -> std::shared_ptr<Bytes> {
+        std::lock_guard guard(a.cacheMutex);
+        return a.cachedIndex == file.entry ? a.cached : nullptr;
+    };
     if (stop.stop_requested())
         throw E_ABORT;
-    if (a.cached && a.cachedIndex == file.entry)
-        return a.cached;
+    if (auto bytes = cached())
+        return bytes;
+    std::lock_guard guard(a.readerMutex);
+    if (stop.stop_requested())
+        throw E_ABORT;
+    if (auto bytes = cached())
+        return bytes;
     if (!prefetch)
-        a.cached.reset();
+        trimArchiveData(file, false);
     if (Property(a.reader.Get(), file.entry, kpidEncrypted).yes())
         throw E_ACCESSDENIED;
     Property size(a.reader.Get(), file.entry, kpidSize);
@@ -249,6 +271,9 @@ std::shared_ptr<Bytes> archiveData(const ImageFile &file, std::stop_token stop, 
     if (!job->ok || job->output->written != bytes->size())
         throw E_FAIL;
     if (!prefetch) {
+        std::lock_guard cacheGuard(a.cacheMutex);
+        if (stop.stop_requested())
+            throw E_ABORT;
         a.cachedIndex = file.entry;
         a.cached = bytes;
     }

@@ -88,10 +88,12 @@ struct PopupStyle {
 };
 
 struct RecycleDialog : PopupStyle {
+    static constexpr LPCWSTR cannotRecycle = L"请检查文件状态和回收站设置。";
+    static constexpr LPCWSTR fileChanged = L"无法确认原文件，请按 F5 刷新后重试。";
     Path file;
-    bool failure;
+    LPCWSTR failure;
     HWND hot{};
-    RecycleDialog(HWND owner, Palette palette, const Path &path, bool error = false)
+    RecycleDialog(HWND owner, Palette palette, const Path &path, LPCWSTR error = nullptr)
         : PopupStyle(palette, GetDpiForWindow(owner)), file(path), failure(error) {}
     void init(HWND dlg) {
         centerDialog(dlg);
@@ -115,7 +117,7 @@ struct RecycleDialog : PopupStyle {
         text(dc, rect(82, 17, 430, 46), failure ? L"未能移到回收站" : L"将这张图片移到回收站？", title,
              c.text);
         text(dc, rect(82, 46, 430, 72),
-             failure ? L"请检查文件状态和回收站设置。" : L"删除后可从 Windows 回收站还原。", captionFont,
+             failure ? failure : L"删除后可从 Windows 回收站还原。", captionFont,
              c.secondary);
         box(dc, rect(24, 88, 424, 180), c.canvas, 12);
         text(dc, rect(36, 96, 412, 127), file.filename().wstring(), body, c.text);

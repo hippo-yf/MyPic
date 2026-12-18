@@ -10,11 +10,14 @@ class RecycleGuard final
                                           IFileOperationProgressSink> {
   public:
     HRESULT result = E_ABORT;
+    Path path;
+    FileStamp expected{};
     STDMETHOD(PreDeleteItem)(DWORD flags, IShellItem *item) override {
         SFGAOF attributes{};
         constexpr SFGAOF mask = SFGAO_FILESYSTEM | SFGAO_FOLDER;
         if (!(flags & TSF_DELETE_RECYCLE_IF_POSSIBLE) || !item ||
-            FAILED(item->GetAttributes(mask, &attributes)) || attributes != SFGAO_FILESYSTEM)
+            FAILED(item->GetAttributes(mask, &attributes)) || attributes != SFGAO_FILESYSTEM ||
+            fileStamp(path) != expected)
             return E_ABORT;
         return S_OK;
     }
@@ -44,15 +47,19 @@ class RecycleGuard final
     STDMETHOD(ResumeTimer)() override { return S_OK; }
 };
 
-inline bool recycleFile(HWND owner, const Path &path) {
+inline bool recycleFile(HWND owner, const Path &path, const FileStamp &expected) {
     std::error_code ec;
     if (!fs::is_regular_file(fs::symlink_status(path, ec)))
         return false;
     ComPtr<IShellItem> item;
     ComPtr<IFileOperation> operation;
     auto guard = Microsoft::WRL::Make<RecycleGuard>();
+    if (!guard)
+        return false;
+    guard->path = path;
+    guard->expected = expected;
     BOOL aborted = TRUE;
-    return guard && SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item))) &&
+    return SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item))) &&
            SUCCEEDED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_INPROC_SERVER,
                                       IID_PPV_ARGS(&operation))) &&
            SUCCEEDED(operation->SetOwnerWindow(owner)) &&
