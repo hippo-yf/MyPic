@@ -5,13 +5,13 @@
 
 enum class SlideEffect : UINT { Cut, Fade, Left, Up, Reveal };
 inline constexpr LPCWSTR slideEffects[] = {L"直接切换", L"淡入淡出", L"向左推移", L"向上推移", L"中心展开"};
-inline constexpr UINT slideSeconds[] = {1, 2, 3, 5, 10, 15, 30, 60};
 
 struct Slideshow {
     static constexpr UINT_PTR advanceTimer = 7, animationTimer = 8;
     static constexpr UINT animationMs = 360;
     SlideEffect effect = SlideEffect::Fade;
-    UINT seconds = 3;
+    static constexpr UINT minMs = 1000, maxMs = 60000, stepMs = 100;
+    UINT intervalMs = 3000;
     bool loop = false;
 
     // Only preferences survive a restart. The two timers are independent of GIF/WebP playback.
@@ -22,9 +22,9 @@ struct Slideshow {
         auto get = [&](LPCWSTR key, UINT fallback) {
             return GetPrivateProfileIntW(L"Slideshow", key, fallback, ini.c_str());
         };
-        UINT value = get(L"Seconds", 3);
-        seconds = std::find(std::begin(slideSeconds), std::end(slideSeconds), value) != std::end(slideSeconds)
-                      ? value : 3;
+        UINT legacy = get(L"Seconds", 3);
+        UINT value = get(L"IntervalMs", legacy >= 1 && legacy <= 60 ? legacy * 1000 : 3000);
+        intervalMs = value >= minMs && value <= maxMs ? (value + stepMs / 2) / stepMs * stepMs : 3000;
         UINT choice = get(L"Effect", UINT(SlideEffect::Fade));
         effect = choice < std::size(slideEffects) ? SlideEffect(choice) : SlideEffect::Fade;
         loop = get(L"Loop", 0) == 1;
@@ -35,7 +35,7 @@ struct Slideshow {
         auto put = [&](LPCWSTR key, UINT value) {
             WritePrivateProfileStringW(L"Slideshow", key, std::to_wstring(value).c_str(), ini.c_str());
         };
-        put(L"Seconds", seconds);
+        put(L"IntervalMs", intervalMs);
         put(L"Effect", UINT(effect));
         put(L"Loop", loop);
     }

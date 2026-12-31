@@ -53,8 +53,8 @@ struct ActionsMenu : PopupStyle {
     void separator() { add(root, 0, L""); }
     static void measure(MEASUREITEMSTRUCT &d) {
         auto &row = *reinterpret_cast<Row *>(d.itemData);
-        d.itemWidth = row.owner->px(264);
-        d.itemHeight = row.owner->px(row.name.empty() ? 11 : 36);
+        d.itemWidth = row.owner->px(236);
+        d.itemHeight = row.owner->px(row.name.empty() ? 7 : 29);
     }
     void draw(HDC dc, RECT r, const Row &row, bool hot) {
         FillRect(dc, &r, surface);
@@ -64,8 +64,8 @@ struct ActionsMenu : PopupStyle {
             return;
         }
         if (hot)
-            box(dc, {r.left + px(4), r.top + px(1), r.right - px(4), r.bottom - px(1)}, c.hover, 8);
-        RECT symbol{r.left + px(9), r.top, r.left + px(41), r.bottom};
+            box(dc, {r.left + px(4), r.top + px(1), r.right - px(4), r.bottom - px(1)}, c.hover, 6);
+        RECT symbol{r.left + px(6), r.top, r.left + px(36), r.bottom};
         if (row.swatch) {
             int x = (symbol.left + symbol.right) / 2, y = (r.top + r.bottom) / 2;
             box(dc, {x - px(7), y - px(7), x + px(7), y + px(7)}, row.swatch, 7,
@@ -97,7 +97,7 @@ struct ActionsMenu : PopupStyle {
         GetTextExtentPoint32W(dc, row.shortcut.c_str(), int(row.shortcut.size()), &hint);
         SelectObject(dc, previous);
         int reserve = row.selected ? px(26) : row.shortcut.empty() ? 0 : hint.cx + px(14);
-        text(dc, {r.left + px(45), r.top, right - reserve, r.bottom}, row.name, body, c.text);
+        text(dc, {r.left + px(39), r.top, right - reserve, r.bottom}, row.name, body, c.text);
         if (row.selected)
             text(dc, {right - px(22), r.top, right, r.bottom}, L"\uE73E", icon, c.accent, DT_RIGHT);
         else if (!row.shortcut.empty())

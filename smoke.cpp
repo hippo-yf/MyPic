@@ -11,12 +11,12 @@ static bool associationsTest() {
         return ERROR_SUCCESS;
     };
     for (wstring path : {L"C:\\old\\MyPic.exe", L"D:\\图片 目录\\MyPic.exe"}) {
-        if (registerViewer(path, write) || values.size() != 7 + 2 * std::size(imageExtensions))
+        if (registerViewer(path, write) || values.size() != 7 + 2 * std::size(associationExtensions))
             return false;
         if (values[L"Software\\Classes\\MyPic.Image\\shell\\open\\command|"] != L"\"" + path + L"\" \"%1\"" ||
             values[L"Software\\RegisteredApplications|MyPic"] != L"Software\\MyPic\\Capabilities")
             return false;
-        for (wstring ext : imageExtensions)
+        for (wstring ext : associationExtensions)
             if (values[L"Software\\MyPic\\Capabilities\\FileAssociations|" + ext] != L"MyPic.Image" ||
                 !values.contains(L"Software\\Classes\\" + ext + L"\\OpenWithProgids|MyPic.Image"))
                 return false;
@@ -32,11 +32,22 @@ static bool associationsTest() {
                   backup = L"Software\\MyPic\\Capabilities\\PreviousAssociations|";
     values[classes + L".jpg|"] = L"jpg";
     values[classes + L".gif|"] = L"";
+    values[classes + L".psd|"] = L"Photoshop.Image";
+    values[classes + L".ai|"] = L"Illustrator.Artwork";
+    values[classes + L".svg|"] = L"Existing.Svg";
     wstring failed;
     for (int round = 0; round < 2; ++round) {
         if (resetBaseAssociations(read, write, failed) || !failed.empty())
             return false;
-        for (wstring ext : imageExtensions)
+        if (values[classes + L".psd|"] != L"Photoshop.Image" || values[classes + L".ai|"] != L"Illustrator.Artwork" ||
+            values[classes + L".svg|"] != L"Existing.Svg")
+            return false;
+        for (wstring ext : {L".psd", L".ai", L".svg"})
+            if (!supported(L"sample" + ext) || values.contains(backup + ext) ||
+                values.contains(L"Software\\MyPic\\Capabilities\\FileAssociations|" + ext) ||
+                values.contains(classes + ext + L"\\OpenWithProgids|MyPic.Image"))
+                return false;
+        for (wstring ext : associationExtensions)
             if (values[classes + ext + L"|"] != L"MyPic.Image" ||
                 values[backup + ext] != (ext == L".jpg"   ? L"=jpg"
                                          : ext == L".gif" ? L"="
@@ -51,6 +62,48 @@ static bool associationsTest() {
     if (resetBaseAssociations(read, denied, failed) != ERROR_ACCESS_DENIED || failed != L" .jpg" ||
         values[classes + L".jpg|"] != L"other" || values[classes + L".png|"] != L"MyPic.Image" ||
         values[backup + L".png"] != L"=png")
+        return false;
+    auto namedRead = [&](const wstring &key, LPCWSTR name, wstring &value) {
+        auto it = values.find(key + L"|" + name);
+        if (it == values.end())
+            return ERROR_FILE_NOT_FOUND;
+        value = it->second;
+        return ERROR_SUCCESS;
+    };
+    auto erase = [&](const wstring &key, LPCWSTR name) {
+        return values.erase(key + L"|" + name) ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
+    };
+    auto previous = registeredFormats(namedRead);
+    AssociationSelection selected{};
+    for (size_t i = 0; i < formatExtensions.size(); ++i) {
+        wstring ext = formatExtensions[i];
+        selected[i] = ext == L".png" || ext == L".nef" || ext == L".svg" || ext == L".cbz";
+    }
+    failed.clear();
+    if (applyFormats(L"test", previous, selected, namedRead, write, erase, failed) ||
+        !failed.empty() || registeredFormats(namedRead) != selected || values[classes + L".jpg|"] != L"other" ||
+        values[classes + L".gif|"] != L"" || !values.contains(classes + L".gif|") ||
+        values.contains(classes + L".tiff|") || values.contains(backup + L".jpg") ||
+        values[classes + L".svg|"] != L"MyPic.Image" || values[classes + L".cbz|"] != L"MyPic.Image" ||
+        values[classes + L".psd|"] != L"Photoshop.Image" || values[classes + L".ai|"] != L"Illustrator.Artwork")
+        return false;
+    if (applyFormats(L"test", selected, {}, namedRead, write, erase, failed) ||
+        registeredFormats(namedRead) != AssociationSelection{} || values[classes + L".svg|"] != L"Existing.Svg" ||
+        values[classes + L".png|"] != L"png" || values.contains(classes + L".cbz|") ||
+        values.contains(classes + L".nef\\OpenWithProgids|MyPic.Image"))
+        return false;
+    selected.fill(false);
+    selected[0] = true;
+    if (applyFormats(L"test", {}, selected, namedRead, denied, erase, failed) != ERROR_ACCESS_DENIED ||
+        values[classes + L".jpg|"] != L"other")
+        return false;
+    failed.clear();
+    if (applyFormats(L"test", {}, selected, namedRead, write, erase, failed) || !failed.empty() ||
+        values[backup + L".jpg"] != L"=other")
+        return false;
+    values[backup + L".jpg"] = L"bad";
+    if (applyFormats(L"test", selected, {}, namedRead, write, erase, failed) != ERROR_INVALID_DATA ||
+        values[classes + L".jpg|"] != L"MyPic.Image" || registeredFormats(namedRead) != selected)
         return false;
     return registerViewer(L"test", [](auto &&...) { return ERROR_ACCESS_DENIED; }) == ERROR_ACCESS_DENIED;
 }
@@ -132,7 +185,7 @@ static bool popupEdges(HWND owner) {
         };
         ActionsMenu m(themes[0], dpi);
         UiSurface target;
-        int w = m.px(264), h = m.px(36);
+        int w = m.px(236), h = m.px(29);
         if (!target.create(w, m.px(40)))
             return fail(__LINE__);
         auto pixel = [&](int x, int y) { return target.pixels[y * w + x] & 0xffffffu; };
@@ -140,7 +193,7 @@ static bool popupEdges(HWND owner) {
             ActionsMenu::Row row{&m, L"Theme", L"", L"", m.c.accent, false, false};
             m.draw(target.dc, {0, 0, w, h}, row, hot);
             GdiFlush();
-            int cx = (m.px(9) + m.px(41)) / 2, radius = m.px(7);
+            int cx = (m.px(6) + m.px(36)) / 2, radius = m.px(7);
             UINT bg = hot ? m.c.hover : m.c.panel;
             int blended = 0;
             for (int y = -radius; y < radius; ++y)
@@ -197,6 +250,252 @@ static bool popupEdges(HWND owner) {
     std::cout << "Submenu arrows, circular swatches and button edges at 100-200% PASS\n";
     return true;
 }
+static bool menuTest(const App &app, ActionsMenu &menu, HDC dc = nullptr) {
+    std::array<bool, ThemeLast + 1> seen{};
+    auto walk = [&](auto &self, HMENU parent) -> bool {
+        int count = GetMenuItemCount(parent), y = 0;
+        bool separator = true;
+        for (int i = 0; i < count; ++i) {
+            MENUITEMINFO mi{sizeof(mi)};
+            mi.fMask = MIIM_DATA | MIIM_SUBMENU | MIIM_FTYPE | MIIM_ID | MIIM_STATE;
+            if (!GetMenuItemInfo(parent, i, TRUE, &mi) || !mi.dwItemData || !(mi.fType & MFT_OWNERDRAW))
+                return false;
+            auto &row = *reinterpret_cast<ActionsMenu::Row *>(mi.dwItemData);
+            if (row.submenu != bool(mi.hSubMenu) || row.selected != bool(mi.fState & MFS_CHECKED))
+                return false;
+            if (row.name.empty() && separator)
+                return false;
+            separator = row.name.empty();
+            MEASUREITEMSTRUCT measure{};
+            measure.itemData = mi.dwItemData;
+            ActionsMenu::measure(measure);
+            if (measure.itemWidth != UINT(menu.px(236)) || measure.itemHeight != UINT(menu.px(separator ? 7 : 29)))
+                return false;
+            if (dc) {
+                menu.draw(dc, {0, y, LONG(measure.itemWidth), y + LONG(measure.itemHeight)}, row, i == 1);
+                y += measure.itemHeight;
+            }
+            if (mi.hSubMenu) {
+                if (!self(self, mi.hSubMenu))
+                    return false;
+            } else if (!separator) {
+                UINT id = mi.wID;
+                if (!id || id >= seen.size() || seen[id])
+                    return false;
+                seen[id] = true;
+                bool preference = (id >= SetDefaults && id <= RawHighQuality) || (id >= InfoAll && id <= DepthAll) ||
+                                  (id >= SlideLoop && id <= SlideEffectLast) || id >= ThemeFirst;
+                if (preference || (id == OpenSettings && parent != menu.root))
+                    return false;
+            }
+        }
+        return !separator;
+    };
+    if (!walk(walk, menu.root) || !seen[OpenSettings])
+        return false;
+    bool browsing = !app.files.empty();
+    return seen[Open] && seen[OpenFolder] && seen[Full] && seen[PinWindow] && seen[About] &&
+           seen[BorderFollow] == !app.full && seen[Refresh] == browsing && seen[Next] == browsing &&
+           seen[Fit] == browsing && seen[Right] == browsing && seen[Copy] == browsing &&
+           seen[SlideBeginning] == browsing && seen[SlideCurrent] == (browsing && !app.slides.active) &&
+           seen[SlidePause] == app.slides.active && seen[SlideStop] == app.slides.active &&
+           seen[Pause] == (browsing && app.pic && app.pic->frames.size() > 1);
+}
+static bool settingsTest(App &app) {
+    using D = SettingsDialog;
+    auto fail = [](int line) {
+        std::cout << "Settings check failed at line " << line << std::endl;
+        return false;
+    };
+    auto ini = app.preferences.parent_path() / (L"settings-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
+    app.preferences = ini;
+    app.readControls();
+    if (!app.zoomWithCtrl || app.windowFollowsZoom || app.wheelStep != 25 || app.scanDepth() || app.subfolderDepth != 1)
+        return fail(__LINE__);
+    WritePrivateProfileStringW(L"Slideshow", L"Seconds", L"15", ini.c_str());
+    app.slides.read(ini);
+    if (app.slides.intervalMs != 15000)
+        return fail(__LINE__);
+    app.preload = true;
+    app.slides.loop = false;
+    app.action(OpenSettings);
+    if (!app.settings || !app.settings->win)
+        return fail(__LINE__);
+    auto &panel = *app.settings;
+    auto dlg = panel.win;
+    app.action(OpenSettings);
+    if (panel.win != dlg || !IsWindowVisible(dlg) || !IsWindowEnabled(app.win) || GetWindow(dlg, GW_OWNER) != app.win)
+        return fail(__LINE__);
+    for (auto [first, last] : {std::pair{SetDefaults, RawHighQuality}, {InfoAll, DepthAll},
+                              {SlideLoop, SlideEffectLast}, {ThemeFirst, ThemeLast}})
+        for (int i = first; i <= last; ++i)
+            if (!GetDlgItem(dlg, D::control(Action(i))))
+                return fail(__LINE__);
+    RECT original{};
+    GetWindowRect(dlg, &original);
+    for (UINT dpi : {96u, 120u, 144u, 192u, GetDpiForWindow(dlg)}) {
+        SendMessage(dlg, WM_DPICHANGED, MAKELONG(dpi, dpi), reinterpret_cast<LPARAM>(&original));
+        RECT client{};
+        GetClientRect(dlg, &client);
+        for (const auto &b : panel.buttons) {
+            RECT r{};
+            GetWindowRect(b.window, &r);
+            MapWindowPoints(nullptr, dlg, reinterpret_cast<POINT *>(&r), 2);
+            if (IsRectEmpty(&r) || r.left < 0 || r.top < 0 || r.right > client.right || r.bottom > client.bottom) {
+                std::cerr << "scale " << dpi << " control " << GetDlgCtrlID(b.window) << " at " << r.left
+                          << "," << r.top << "-" << r.right << "," << r.bottom << " inside "
+                          << client.right << "x" << client.bottom << " actual DPI " << GetDpiForWindow(dlg) << "\n";
+                return fail(__LINE__);
+            }
+        }
+    }
+    auto click = [&](int id) {
+        auto child = GetDlgItem(panel.win, id);
+        if (!child || !IsWindowVisible(child))
+            return false;
+        SendMessage(child, BM_CLICK, 0, 0);
+        return true;
+    };
+    auto choose = [&](Action action) { return click(D::control(action)) && app.selected(action); };
+    for (int i = 0; i < D::PageCount; ++i) {
+        if (!click(D::tabId + i) || panel.page != i)
+            return fail(__LINE__);
+        for (auto &b : panel.buttons)
+            if (bool(IsWindowVisible(b.window)) != (b.page < 0 || b.page == i))
+                return fail(__LINE__);
+        RedrawWindow(dlg, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    }
+    // Do not invoke the Windows file association command in a UI test.
+    auto apply = GetDlgItem(dlg, D::control(SetDefaults));
+    if (!IsWindowVisible(apply) || IsWindowEnabled(apply))
+        return fail(__LINE__);
+    for (int i = 0; i < int(formatExtensions.size()); ++i) {
+        auto expected = panel.original;
+        expected[i] = !expected[i];
+        if (!click(D::formatId + i) || panel.formats != expected || !IsWindowEnabled(apply) ||
+            !click(D::formatId + i) || panel.formats != panel.original || IsWindowEnabled(apply))
+            return fail(__LINE__);
+    }
+    for (size_t g = 0; g < std::size(D::groups); ++g) {
+        int select = D::groupId + 2 * int(g);
+        auto expected = panel.original;
+        for (bool all : {true, false}) {
+            std::fill(expected.begin() + D::groups[g].first, expected.begin() + D::groupEnd(g), all);
+            if (!click(select + !all) || panel.formats != expected ||
+                bool(IsWindowEnabled(apply)) != (expected != panel.original))
+                return fail(__LINE__);
+        }
+        for (size_t i = D::groups[g].first; i < D::groupEnd(g); ++i)
+            if (panel.original[i] && !click(D::formatId + int(i)))
+                return fail(__LINE__);
+        if (panel.formats != panel.original || IsWindowEnabled(apply))
+            return fail(__LINE__);
+    }
+    if (!click(D::tabId))
+        return fail(__LINE__);
+    for (int i = ThemeFirst; i <= ThemeLast; ++i) {
+        if (!choose(Action(i)) || panel.ui->c.panel != themes[i - ThemeFirst].panel)
+            return fail(__LINE__);
+        UpdateWindow(dlg);
+    }
+    if (!choose(InfoBasic) || !choose(InfoOff) || !choose(InfoAll))
+        return fail(__LINE__);
+    auto key = [&](UINT vk) {
+        MSG msg{GetDlgItem(panel.win, D::tabId + panel.page), WM_KEYDOWN, vk};
+        return panel.translate(msg);
+    };
+    if (!key(VK_RIGHT) || panel.page != D::Browsing || !choose(RawHighQuality) ||
+        !click(D::control(TogglePreload)) || app.preload)
+        return fail(__LINE__);
+    auto edit = GetDlgItem(dlg, D::DepthEdit);
+    if (IsWindowEnabled(edit) || !choose(ToggleSubfolders) || app.scanDepth() != 1 || !IsWindowEnabled(edit) ||
+        !click(D::DepthPlus) || app.scanDepth() != 2 || !click(D::DepthMinus) || app.scanDepth() != 1)
+        return fail(__LINE__);
+    MSG enter{edit, WM_KEYDOWN, VK_RETURN};
+    SetWindowText(edit, L"143");
+    if (!panel.translate(enter) || app.scanDepth() != 143)
+        return fail(__LINE__);
+    SetWindowText(edit, L"0");
+    if (!panel.translate(enter) || app.scanDepth() != 143 || !choose(DepthAll) || app.scanDepth() != UINT_MAX ||
+        IsWindowEnabled(edit) || !choose(DepthLimited) || app.scanDepth() != 143)
+        return fail(__LINE__);
+    if (!key(VK_RIGHT) || panel.page != D::Zoom || !choose(ZoomWheel) || !choose(ZoomWindowFollow))
+        return fail(__LINE__);
+    auto setBar = [&](int id, UINT pos) {
+        auto bar = GetDlgItem(dlg, id);
+        SendMessage(bar, TBM_SETPOS, TRUE, pos);
+        SendMessage(dlg, WM_HSCROLL, TB_THUMBTRACK, LPARAM(bar));
+        SendMessage(dlg, WM_HSCROLL, TB_ENDTRACK, LPARAM(bar));
+    };
+    auto dragBar = [&](int id) {
+        auto bar = GetDlgItem(dlg, id);
+        RECT area{}, thumb{};
+        GetClientRect(bar, &area);
+        RedrawWindow(bar, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+        SendMessage(bar, TBM_GETTHUMBRECT, 0, LPARAM(&thumb));
+        SendMessage(bar, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM((thumb.left + thumb.right) / 2, thumb.top + 4));
+        // Read the live rail after partial thumb updates. A full WM_PRINTCLIENT
+        // snapshot alone cannot detect stale pixels between the two positions.
+        bool ok = true;
+        for (int pct : {80, 15, 65, 30, 100}) {
+            SendMessage(bar, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(area.right * pct / 100, area.bottom / 2));
+            UpdateWindow(bar);
+            HDC dc = GetDC(bar);
+            for (int p : {8, 25, 40, 50, 75, 90}) {
+                auto expected = nativeColor(p < pct ? app.colors.accent : app.colors.muted);
+                if (GetPixel(dc, area.right * p / 100, area.bottom / 2) != expected)
+                    ok = false;
+            }
+            ReleaseDC(bar, dc);
+        }
+        SendMessage(bar, WM_LBUTTONUP, 0, MAKELPARAM(area.right, area.bottom / 2));
+        return ok;
+    };
+    auto wheel = GetDlgItem(dlg, D::WheelSlider);
+    if (!dragBar(D::WheelSlider) || app.wheelStep != 100)
+        return fail(__LINE__);
+    setBar(D::WheelSlider, 0);
+    if (app.wheelStep)
+        return fail(__LINE__);
+    setBar(D::WheelSlider, 36);
+    SendMessage(wheel, WM_KEYDOWN, VK_RIGHT, 0);
+    SendMessage(wheel, WM_KEYUP, VK_RIGHT, 0);
+    if (app.wheelStep != 37)
+        return fail(__LINE__);
+    if (!click(D::tabId + D::Playback) || !choose(SlideEffectLast) || !choose(SlideLoop))
+        return fail(__LINE__);
+    if (!dragBar(D::IntervalSlider) || app.slides.intervalMs != Slideshow::maxMs)
+        return fail(__LINE__);
+    setBar(D::IntervalSlider, 47);
+    Slideshow saved;
+    saved.read(ini);
+    app.zoomWithCtrl = true;
+    app.windowFollowsZoom = app.includeSubfolders = false;
+    app.readControls();
+    if (App::readRawMode(ini) != RawMode::HighQuality || saved.intervalMs != 4700 ||
+        !saved.loop || saved.effect != app.slides.effect ||
+        GetPrivateProfileIntW(L"View", L"Preload", 1, ini.c_str()) ||
+        app.wheelStep != 37 || app.zoomWithCtrl || !app.windowFollowsZoom || app.scanDepth() != 143 ||
+        GetPrivateProfileIntW(L"View", L"Theme", 0, ini.c_str()) != std::size(themes) - 1)
+        return fail(__LINE__);
+    if (!click(IDOK) || panel.win || IsWindow(dlg))
+        return fail(__LINE__);
+    app.action(OpenSettings);
+    if (!panel.win || !key(VK_LEFT) || panel.page != D::Zoom || !app.selected(RawHighQuality))
+        return fail(__LINE__);
+    if (!key(VK_ESCAPE) || panel.win)
+        return fail(__LINE__);
+    app.action(OpenSettings);
+    SendMessage(panel.win, WM_CLOSE, 0, 0);
+    if (panel.win || !IsWindowEnabled(app.win))
+        return fail(__LINE__);
+    app.action(OpenSettings);
+    DestroyWindow(app.win);
+    app.preferences.clear();
+    fs::remove(ini);
+    std::cout << "Settings, group selection, themes, slider pixels, depth, keyboard and persistence PASS\n";
+    return !panel.win;
+}
 static bool popupTest(App &app, const Path &path) {
     if (!popupEdges(app.win))
         return false;
@@ -219,27 +518,7 @@ static bool popupTest(App &app, const Path &path) {
         app.setTheme(n);
         ActionsMenu m(app.colors, 96);
         app.populateMenu(m);
-        int count = GetMenuItemCount(m.root);
-        if (count < 14)
-            return false;
-        int y = 0, branches = 0;
-        for (int i = 0; i < count; ++i) {
-            MENUITEMINFO mi{sizeof(mi)};
-            mi.fMask = MIIM_DATA | MIIM_SUBMENU | MIIM_FTYPE;
-            if (!GetMenuItemInfo(m.root, i, TRUE, &mi) || !mi.dwItemData || !(mi.fType & MFT_OWNERDRAW))
-                return false;
-            if (mi.hSubMenu) {
-                bool raw = GetMenuItemID(mi.hSubMenu, 0) == RawPreview;
-                if (raw ? GetMenuItemCount(mi.hSubMenu) != 2 : GetMenuItemCount(mi.hSubMenu) < 3)
-                    return false;
-                ++branches;
-            }
-            auto &row = *reinterpret_cast<ActionsMenu::Row *>(mi.dwItemData);
-            auto height = row.name.empty() ? 11 : 36;
-            m.draw(dc, {0, y, 264, y + height}, row, i == 1);
-            y += height;
-        }
-        if (branches != 8)
+        if (!menuTest(app, m, dc))
             return false;
         for (LPCWSTR failure : {LPCWSTR{}, RecycleDialog::cannotRecycle, RecycleDialog::fileChanged}) {
             RecycleDialog prompt(owner, app.colors, path, failure);
@@ -329,6 +608,38 @@ static bool zoomCheck(App &app, const ImageFile &file) {
         if (std::abs(projected.x - anchor.x) > .01f || std::abs(projected.y - anchor.y) > .01f)
             return false;
     }
+    if (pic.scalable() && pic.previewScale() >= 1) {
+        // An SVG icon can already exceed its nominal dimensions at fit.
+        // Zoom again and check the visible crop in the original coordinates.
+        app.zoom(pic.previewScale() * 3, anchor.x, anchor.y);
+        auto crop = app.visible();
+        if (!crop.w || crop.cols() <= crop.w || crop.rows() <= crop.h)
+            return false;
+        auto tile = decode(file, {}, crop, {}, false, &pic);
+        if (tile->area != crop || !tile->scalable() || tile->previewScale() <= pic.previewScale() ||
+            tile->size() > previewBudget)
+            return false;
+        double error = 0;
+        unsigned count = 0;
+        for (UINT y = 0; y < pic.height; ++y) {
+            double sy = (y + .5) * pic.sourceHeight() / pic.height - crop.y;
+            if (sy < 0 || sy >= crop.h)
+                continue;
+            for (UINT x = 0; x < pic.width; ++x) {
+                double sx = (x + .5) * pic.sourceWidth() / pic.width - crop.x;
+                if (sx < 0 || sx >= crop.w)
+                    continue;
+                auto tx = UINT(sx * tile->width / crop.w), ty = UINT(sy * tile->height / crop.h);
+                for (UINT c = 0; c < 4; ++c) {
+                    error += std::abs(tile->frames[0].pixels[(ty * tile->width + tx) * 4 + c] -
+                                      pic.frames[0].pixels[(y * pic.width + x) * 4 + c]);
+                    ++count;
+                }
+            }
+        }
+        std::cout << " vector crop " << crop.w << "x" << crop.h << " rendered " << tile->width << "x" << tile->height;
+        return count && error / count < 5;
+    }
     if (!pic.area.w || pic.previewScale() == 1) {
         std::cout << " no detail tile, frames " << pic.frames.size();
         return !app.visible().w;
@@ -338,7 +649,7 @@ static bool zoomCheck(App &app, const ImageFile &file) {
         return false;
     auto tile = decode(file, {}, box, {}, false, &pic, app.rawMode);
     if (tile->area != box || tile->orientation != pic.orientation ||
-        tile->rawSource != pic.rawSource || tile->jpegOffset != pic.jpegOffset)
+        tile->rawSource != pic.rawSource || tile->jpegOffset != pic.jpegOffset || tile->designSource != pic.designSource)
         return false;
     if (pic.rawSource == Image::RawSource::EmbeddedPreview)
         std::cout << " embedded JPEG at " << pic.jpegOffset;
@@ -496,6 +807,46 @@ static bool slidePixels() {
 }
 
 int wmain(int argc, wchar_t **argv) {
+    if (argc == 3 && wstring(argv[1]) == L"--design-check") {
+        Apartment com;
+        if (!associationsTest())
+            return 80;
+        auto files = isArchive(argv[2]) ? archiveImages(argv[2], {}) : folderImages(argv[2], {});
+        if (files.empty())
+            return 190;
+        for (auto &file : files) {
+            try {
+                auto img = decode(file, {}, {}, {320, 240}, true);
+                if (img->designSource == Image::DesignSource::None || img->metadata.empty() ||
+                    img->width > 320 || img->height > 240 || img->frames.size() != 1)
+                    return 191;
+                if (img->scalable() && img->area != img->fittedRegion({320, 240}))
+                    return 194;
+                if (img->designSource == Image::DesignSource::FirstPage &&
+                    img->sourceWidth() >= 4096 && img->sourceHeight() >= 2304) {
+                    Region crop{(img->sourceWidth() - 4096) / 2, (img->sourceHeight() - 2304) / 2, 4096, 2304};
+                    auto tile = decode(file, {}, crop, {}, false, img.get());
+                    if (tile->area != crop || tile->width != crop.w || tile->height != crop.h)
+                        return 193;
+                }
+                std::cout << file.path.filename().string() << " "
+                          << (img->scalable() ? "svg" :
+                              img->designSource == Image::DesignSource::FirstPage ? "page" :
+                              img->designSource == Image::DesignSource::Composite ? "merged" : "thumb")
+                          << " " << img->sourceWidth() << " " << img->sourceHeight();
+                for (UINT x : {img->width / 4, img->width * 3 / 4}) {
+                    auto p = img->frames[0].pixels.data() + (img->width * (img->height / 2) + x) * 4;
+                    for (int channel : {2, 1, 0, 3})
+                        std::cout << " " << int(p[channel]);
+                }
+                std::cout << std::endl;
+            } catch (HRESULT hr) {
+                std::cerr << file.path.filename().string() << " HRESULT " << std::hex << hr << std::endl;
+                return 192;
+            }
+        }
+        return 0;
+    }
     if (argc == 2 && wstring(argv[1]) == L"--transparency") {
         Apartment com;
         return transparencyTest() ? 0 : 176;
@@ -540,7 +891,8 @@ int wmain(int argc, wchar_t **argv) {
     if (!preloadTest && !rawWheel && !rawModeTest && !zoomTest && !archiveTest && argc != 2 &&
         !(argc == 3 && fs::is_regular_file(argv[1]) && fs::is_regular_file(argv[2])))
         return 1;
-    if (wstring(argv[1]) == L"--focus-test" || wstring(argv[1]) == L"--window-state")
+    if (wstring(argv[1]) == L"--focus-test" || wstring(argv[1]) == L"--window-state" ||
+        wstring(argv[1]) == L"--settings")
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     Apartment com;
     App app;
@@ -560,6 +912,8 @@ int wmain(int argc, wchar_t **argv) {
     RECT client{};
     GetClientRect(hwnd, &client);
     SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(client.right, client.bottom));
+    if (wstring(argv[1]) == L"--settings")
+        return settingsTest(app) ? 0 : 214;
     if (preloadTest || zoomTest)
         app.rawMode = wstring(argv[1]).ends_with(L"-hd") ? RawMode::HighQuality : RawMode::Preview;
     if (zoomTest) {
@@ -814,8 +1168,7 @@ int wmain(int argc, wchar_t **argv) {
             return 81;
         ActionsMenu menu(app.colors, 96);
         app.populateMenu(menu);
-        if (GetMenuState(menu.root, SetDefaults, MF_BYCOMMAND) == UINT(-1) ||
-            GetMenuState(menu.root, About, MF_BYCOMMAND) == UINT(-1))
+        if (!menuTest(app, menu))
             return 82;
         for (UINT dpi : {96, 120, 144, 192}) {
             if (dpi != 96)
@@ -848,7 +1201,7 @@ int wmain(int argc, wchar_t **argv) {
         if (app.preferences.parent_path().filename().wstring().starts_with(L"theme-check-")) {
             if (app.themeIndex != 0 || app.wheelStep != 25)
                 return 27;
-            app.action(WheelLast);
+            app.setWheelStep(70);
             app.action(Action(ThemeFirst + 3));
             if (GetPrivateProfileIntW(L"View", L"Theme", 0, app.preferences.c_str()) != 3)
                 return 28;
@@ -885,6 +1238,157 @@ int wmain(int argc, wchar_t **argv) {
         }
         return true;
     };
+    if (wstring(argv[1]) == L"--folders") {
+        auto folder = app.preferences.parent_path() / (L"folders-" + std::to_wstring(GetCurrentProcessId()));
+        if (!fs::create_directory(folder))
+            return 215;
+        app.preferences.clear();
+        app.includeSubfolders = app.allDepths = false;
+        app.subfolderDepth = 1;
+        app.preload = true;
+        const std::vector<Path> files{folder / "2.png", folder / "10.png", folder / "2/a.png",
+                                      folder / "2/inner/b.png", folder / "2/inner/nested/c.png",
+                                      folder / "10/d.png"};
+        for (auto &p : files) {
+            fs::create_directories(p.parent_path());
+            fs::copy_file(L"test/smoke/10.png", p);
+        }
+        std::stop_source canceled;
+        canceled.request_stop();
+        if (!folderImages(folder, canceled.get_token(), UINT_MAX).empty())
+            return 216;
+        auto check = [&](size_t count, size_t pos, size_t which) {
+            return wait([&] { return !app.loading && app.pic && app.files.size() == count &&
+                                     app.index == pos && app.displayedIndex == pos && app.files[pos].path == files[which]; });
+        };
+        app.open(folder);
+        if (!check(2, 0, 0))
+            return 217;
+        auto pic = app.pic;
+        app.action(ToggleSubfolders);
+        if (!check(4, 0, 0) || app.pic != pic || app.files[2].path != files[2] || app.files[3].path != files[5])
+            return 218;
+        app.action(Next);
+        if (!check(4, 1, 1) || !wait([&] { return app.loader.hasPreview(app.files[2], app.previewBounds()); }))
+            return 219;
+        auto hits = app.loader.cacheHits.load();
+        app.action(Next);
+        if (!check(4, 2, 2) || app.loader.cacheHits == hits)
+            return 220;
+        app.action(Refresh);
+        if (!check(4, 2, 2) || app.browseRoot != folder)
+            return 221;
+        app.setSubfolderDepth(2);
+        if (!check(5, 2, 2) || app.files[3].path != files[3])
+            return 222;
+        app.action(DepthAll);
+        if (!check(6, 2, 2))
+            return 223;
+        for (size_t i = 0; i < files.size(); ++i)
+            if (app.files[i].path != files[i])
+                return 224;
+        app.action(SlideCurrent);
+        app.slides.due = GetTickCount64();
+        app.advanceSlide();
+        if (!check(6, 3, 3) || !app.slides.active)
+            return 225;
+        app.action(SlideStop);
+        for (int i = 0; i < 12; ++i)
+            app.action(ToggleSubfolders);
+        app.action(ToggleSubfolders);
+        if (!check(2, 0, 0))
+            return 226;
+        app.action(ToggleSubfolders);
+        app.open(files[1]);
+        if (!check(6, 1, 1))
+            return 227;
+        std::cout << "Natural order, depth, live scan, refresh, cancellation, prefetch and slideshow PASS\n";
+        auto bounds = [&] {
+            RECT r{};
+            GetWindowRect(hwnd, &r);
+            return r;
+        };
+        app.action(ZoomWindowFollow);
+        app.action(ZoomWheel);
+        app.setWheelStep(25);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        UpdateWindow(hwnd);
+        for (auto mode : {BorderOff, BorderFixed, BorderFollow}) {
+            app.action(mode);
+            app.action(Fit);
+            auto start = bounds();
+            auto center = POINT{LONG(app.W / 2), LONG(app.bottom() / 2)};
+            ClientToScreen(hwnd, &center);
+            auto wheel = [&](int delta) {
+                SendMessage(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, WORD(delta)), MAKELPARAM(center.x, center.y));
+            };
+            auto originalZoom = app.z;
+            wheel(-120);
+            auto smaller = bounds();
+            if (smaller.right - smaller.left >= start.right - start.left ||
+                smaller.bottom - smaller.top >= start.bottom - start.top ||
+                std::abs(app.z / originalZoom - .8f) > .0001f || app.index != 1)
+                return 228;
+            wheel(120);
+            auto restored = bounds();
+            if (std::abs((restored.right - restored.left) - (start.right - start.left)) > 1 ||
+                std::abs((restored.bottom - restored.top) - (start.bottom - start.top)) > 1)
+                return 229;
+            for (int i = 0; i < 12; ++i) {
+                wheel(i % 2 ? 120 : -120);
+                if (app.fullPaint || !app.g.bitmap || app.g.width != UINT(app.W) || app.g.height != UINT(app.H))
+                    return 237;
+            }
+            app.action(ZoomWindowFixed);
+            app.action(Plus);
+            auto fixed = bounds();
+            if (!EqualRect(&restored, &fixed))
+                return 230;
+            app.action(ZoomWindowFollow);
+        }
+        app.action(Full);
+        auto full = bounds();
+        app.action(Minus);
+        auto sameFull = bounds();
+        if (!app.full || !EqualRect(&full, &sameFull))
+            return 231;
+        app.action(Full);
+        app.action(BorderOff);
+        ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+        auto maximized = bounds();
+        app.action(Plus);
+        auto sameMax = bounds();
+        if (!IsZoomed(hwnd) || !EqualRect(&maximized, &sameMax))
+            return 232;
+        ShowWindow(hwnd, SW_HIDE);
+        SendMessage(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(MK_CONTROL, WORD(-WHEEL_DELTA)), 0);
+        if (!check(6, 2, 2))
+            return 233;
+        fs::create_directory(folder / "empty");
+        fs::create_directory(folder / "empty/child");
+        auto only = folder / "empty/child/photo.png";
+        fs::copy_file(files[0], only);
+        app.open(folder / "empty");
+        if (!wait([&] { return !app.loading && app.pic && app.files.size() == 1; }))
+            return 234;
+        app.action(ToggleSubfolders);
+        if (!wait([&] { return !app.loading && !app.pic && app.files.empty() && !app.message.empty(); }))
+            return 235;
+        app.action(ToggleSubfolders);
+        if (!wait([&] { return !app.loading && app.pic && app.files.size() == 1 && app.files[0].path == only; }))
+            return 236;
+        DestroyWindow(hwnd);
+        fs::remove(only);
+        fs::remove(only.parent_path());
+        fs::remove(folder / "empty");
+        for (auto &p : files)
+            fs::remove(p);
+        for (auto p : {"2/inner/nested", "2/inner", "2", "10"})
+            fs::remove(folder / p);
+        fs::remove(folder);
+        std::cout << "Window follow/fixed, synchronous zoom painting, borderless, fullscreen, maximized and wheel swap PASS\n";
+        return 0;
+    }
     if (wstring(argv[1]) == L"--slideshow") {
         if (!slidePixels())
             return 190;
@@ -893,7 +1397,7 @@ int wmain(int argc, wchar_t **argv) {
         if (fs::exists(app.preferences))
             return 191;
         app.slides.read(app.preferences);
-        if (app.slides.seconds != 3 || app.slides.loop || app.slides.effect != SlideEffect::Fade)
+        if (app.slides.intervalMs != 3000 || app.slides.loop || app.slides.effect != SlideEffect::Fade)
             return 192;
         app.preload = true;
         app.files = {L"artwork/viewer.png", L"artwork/screenshot.png", L"test/preload/01.jpg"};
@@ -912,7 +1416,7 @@ int wmain(int argc, wchar_t **argv) {
             return 193;
         app.paint();
         auto hits = app.loader.cacheHits.load();
-        app.action(SlideTimeFirst);
+        app.setSlideInterval(1000);
         press(VK_F6);
         if (!app.slides.active || app.slides.paused || !app.slides.due || app.index != 1 || app.imageOnly())
             return 194;
@@ -923,18 +1427,19 @@ int wmain(int argc, wchar_t **argv) {
         if (!wait([&] { return !app.g.outgoing.image; }) || !wait([&] { return !app.slides.active; }) ||
             app.index != 2 || app.loading || app.slides.due)
             return 196;
-        app.action(Action(SlideTimeLast));
+        app.setSlideInterval(60000);
         app.action(SlideLoop);
         app.action(Action(SlideEffectFirst + int(SlideEffect::Left)));
         Slideshow saved;
         saved.read(app.preferences);
-        if (saved.active || !saved.loop || saved.seconds != 60 || saved.effect != SlideEffect::Left)
+        if (saved.active || !saved.loop || saved.intervalMs != 60000 || saved.effect != SlideEffect::Left)
             return 197;
         ActionsMenu options(app.colors, 96);
         app.populateMenu(options);
-        for (Action a : {SlideLoop, SlideTimeLast, Action(SlideEffectFirst + int(SlideEffect::Left))}) {
-            UINT state = GetMenuState(options.root, a, MF_BYCOMMAND);
-            if (state == UINT(-1) || !(state & MF_CHECKED))
+        if (!menuTest(app, options))
+            return 198;
+        for (Action a : {SlideLoop, Action(SlideEffectFirst + int(SlideEffect::Left))}) {
+            if (!app.selected(a))
                 return 198;
         }
         app.action(SlideBeginning);
@@ -944,6 +1449,10 @@ int wmain(int argc, wchar_t **argv) {
         advance();
         if (!app.slides.paused || app.index || app.slides.due || app.paused)
             return 200;
+        ActionsMenu pausedMenu(app.colors, 96);
+        app.populateMenu(pausedMenu);
+        if (!menuTest(app, pausedMenu))
+            return 198;
         press(VK_RIGHT);
         if (!ready(1) || app.slides.due)
             return 201;
@@ -965,6 +1474,10 @@ int wmain(int argc, wchar_t **argv) {
             advance();
             if (!ready(0) || !app.slides.active || app.full != (mode == Full) || app.borderMode != border)
                 return 205;
+            ActionsMenu playing(app.colors, 96);
+            app.populateMenu(playing);
+            if (!menuTest(app, playing))
+                return 198;
             app.paint();
             press(VK_ESCAPE);
             if (app.slides.active || app.full != (mode == Full) || app.borderMode != border || app.g.outgoing.image)
@@ -1170,11 +1683,8 @@ int wmain(int argc, wchar_t **argv) {
             }) || app.rawMode != mode || app.pic->rawSource != source || App::readRawMode(app.preferences) != mode)
                 return false;
             app.paint();
-            ActionsMenu menu(app.colors, 96);
-            app.populateMenu(menu);
-            auto checked = [&](Action a) { return (GetMenuState(menu.root, a, MF_BYCOMMAND) & MF_CHECKED) != 0; };
             bool preview = mode == RawMode::Preview;
-            return checked(RawPreview) == preview && checked(RawHighQuality) != preview &&
+            return app.selected(RawPreview) == preview && app.selected(RawHighQuality) != preview &&
                    app.infoLayout.badge == (preview ? L"预览" : L"RAW");
         };
         auto clickBadge = [&] {
@@ -1244,7 +1754,7 @@ int wmain(int argc, wchar_t **argv) {
         }
         DestroyWindow(hwnd);
         fs::remove(app.preferences);
-        std::cout << "RAW defaults, persistence, badge, zoom, menu, rapid switches and preload PASS" << std::endl;
+        std::cout << "RAW defaults, persistence, badge, zoom, settings, rapid switches and preload PASS" << std::endl;
         return 0;
     }
     if (rawWheel) {
@@ -1319,6 +1829,10 @@ int wmain(int argc, wchar_t **argv) {
         }
         if (!app.pic || app.files.empty())
             return 137;
+        ActionsMenu archiveMenu(app.colors, 96);
+        app.populateMenu(archiveMenu);
+        if (!menuTest(app, archiveMenu))
+            return 198;
         static bool prompted;
         app.confirmDelete = [](HWND, const Path &) { prompted = true; return false; };
         app.action(Recycle);
@@ -1849,12 +2363,7 @@ int wmain(int argc, wchar_t **argv) {
         if (!wait([&] { return app.pic && app.files.size() >= 6; }))
             return 40;
         app.preferences.clear();
-        auto preloadChecked = [&] {
-            ActionsMenu menu(app.colors, 96);
-            app.populateMenu(menu);
-            auto state = GetMenuState(menu.root, TogglePreload, MF_BYCOMMAND);
-            return state != UINT(-1) && (state & MF_CHECKED);
-        };
+        auto preloadChecked = [&] { return app.selected(TogglePreload); };
         auto bounds = app.previewBounds();
         auto fits = [&] {
             return app.pic && app.pic->size() <= previewBudget &&
@@ -2028,23 +2537,24 @@ int wmain(int argc, wchar_t **argv) {
         };
         float original = app.z;
         app.preferences.clear();
-        for (UINT i = 0; i < std::size(wheelSteps); ++i) {
-            app.action(Action(WheelFirst + i));
-            ActionsMenu menu(app.colors, 96);
-            app.populateMenu(menu);
-            for (UINT j = 0; j < std::size(wheelSteps); ++j) {
-                auto state = GetMenuState(menu.root, WheelFirst + j, MF_BYCOMMAND);
-                if (state == UINT(-1) || bool(state & MF_CHECKED) != (i == j))
-                    return 89;
-            }
+        app.action(ZoomCtrlWheel);
+        app.action(ZoomWindowFixed);
+        for (UINT step : {0u, 1u, 25u, 37u, 100u}) {
+            app.setWheelStep(step);
             wheel(120, MK_CONTROL);
-            if (app.index != 0 || std::abs(app.z / original - (1.10f + i * .15f)) > 0.00001f)
+            if (app.index != 0 || std::abs(app.z / original - (1.f + step / 100.f)) > 0.00001f || (!step && !app.fit))
                 return 46;
             wheel(-120, MK_CONTROL);
             if (app.index != 0 || std::abs(app.z / original - 1.f) > 0.00001f)
                 return 57;
         }
-        std::cout << "Five Ctrl+wheel steps and menu selection PASS" << std::endl;
+        app.action(ZoomWheel);
+        wheel(120);
+        if (app.index || std::abs(app.z / original - 2.f) > .00001f)
+            return 89;
+        wheel(-120);
+        app.action(ZoomCtrlWheel);
+        std::cout << "0-100% wheel steps and both zoom bindings PASS" << std::endl;
         wheel(-60);
         if (app.index != 0)
             return 47;

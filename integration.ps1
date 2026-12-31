@@ -13,6 +13,8 @@ function Set-ViewerValue($key,$name,$value) {
     else { [void](New-ItemProperty -LiteralPath $key -Name $name -PropertyType String -Value $value -Force) }
 }
 if ($Remove) {
+    # Include optional formats only when cleaning up selections made in Settings.
+    $extensions += '.psd','.ai','.svg','.zip','.cbz','.7z','.cb7','.rar','.cbr'
     $previous = Get-Item -LiteralPath "$app\PreviousAssociations" -ErrorAction SilentlyContinue
     foreach ($ext in $extensions) {
         $key = Get-Item -LiteralPath "$classes\$ext" -ErrorAction SilentlyContinue

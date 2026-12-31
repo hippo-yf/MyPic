@@ -1,7 +1,10 @@
-#include "viewer.h"
+#include "design.h"
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <lunasvg.h>
+#include <stdexcept>
+#include <string_view>
 #include <turbojpeg.h>
 #include <webp/demux.h>
 #include <wincodec.h>
@@ -22,7 +25,7 @@ std::optional<FileStamp> fileStamp(const Path &path) {
                      join(info.nFileSizeHigh, info.nFileSizeLow),
                      join(info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime)};
 }
-static size_t checkedSize(UINT w, UINT h) {
+size_t checkedSize(UINT w, UINT h) {
     if (!w || !h || w > 65535 || h > 65535 || size_t(w) * h > budget / 4)
         throw E_OUTOFMEMORY;
     return size_t(w) * h * 4;
@@ -36,9 +39,11 @@ class InputFile {
     size_t length = 0;
 
   public:
-    InputFile(const Path &path, const Bytes *source) : memory(source) {
+    InputFile(const Path &path, const Bytes *source, size_t maxBytes = budget) : memory(source) {
         if (memory) {
             length = memory->size();
+            if (length > maxBytes)
+                throw E_OUTOFMEMORY;
             return;
         }
         auto root = path.root_path().wstring();
@@ -47,7 +52,7 @@ class InputFile {
                                       nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (file != INVALID_HANDLE_VALUE) {
                 LARGE_INTEGER size{};
-                if (GetFileSizeEx(file, &size) && size.QuadPart > 0 && size.QuadPart <= LONGLONG(budget)) {
+                if (GetFileSizeEx(file, &size) && size.QuadPart > 0 && size.QuadPart <= LONGLONG(maxBytes)) {
                     length = size_t(size.QuadPart);
                     HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
                     if (mapping) {
@@ -62,6 +67,8 @@ class InputFile {
             return;
         std::ifstream in(path, std::ios::binary | std::ios::ate);
         auto n = in.tellg();
+        if (n > std::streamoff(maxBytes))
+            throw E_OUTOFMEMORY;
         if (n <= 0 || n > std::streamoff(budget))
             throw E_FAIL;
         length = static_cast<size_t>(n);
@@ -94,7 +101,7 @@ static UINT meta(IWICMetadataQueryReader *reader, LPCWSTR key, UINT fallback = 0
     PropVariantClear(&v);
     return fallback;
 }
-static Region selectArea(UINT w, UINT h, Region region, SIZE bounds) {
+Region selectArea(UINT w, UINT h, Region region, SIZE bounds) {
     if (!w || !h || w > INT_MAX || h > INT_MAX)
         throw E_FAIL;
     if (region.w) {
@@ -104,12 +111,14 @@ static Region selectArea(UINT w, UINT h, Region region, SIZE bounds) {
     }
     return previewRegion(w, h, bounds);
 }
-Region previewRegion(UINT w, UINT h, SIZE bounds) {
+Region previewRegion(UINT w, UINT h, SIZE bounds, bool scalable) {
     Region area{0, 0, w, h, 1};
     // Bounds are physical pixels, already adjusted for EXIF and viewer chrome.
     if (bounds.cx > 0 && bounds.cy > 0) {
-        double fit = std::min({1., double(bounds.cx) / w, double(bounds.cy) / h,
-                               8192. / std::max(w, h), std::sqrt(double(previewBudget / 4) / w / h)});
+        double fit = std::min({double(bounds.cx) / w, double(bounds.cy) / h, 8192. / std::max(w, h),
+                               std::sqrt(double(previewBudget / 4) / w / h)});
+        if (!scalable)
+            fit = std::min(1., fit);
         UINT width = std::max(1L, std::lround(w * fit));
         UINT height = std::max(1L, std::lround(h * fit));
         if (uint64_t(width) * height > previewBudget / 4) {
@@ -390,6 +399,36 @@ static void wicPixels(IWICImagingFactory *factory, IWICBitmapSource *frame, Regi
     check(conv->CopyPixels(nullptr, area.cols() * 4, UINT(pixels.size()), pixels.data()));
 }
 
+Picture decodeStill(IStream *stream, Region region, SIZE bounds, bool exactSize) {
+    ComPtr<IWICImagingFactory> factory;
+    check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)));
+    ComPtr<IWICBitmapDecoder> decoder;
+    check(factory->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnDemand, &decoder));
+    ComPtr<IWICBitmapFrameDecode> frame;
+    check(decoder->GetFrame(0, &frame));
+    UINT w, h;
+    check(frame->GetSize(&w, &h));
+    auto img = std::make_shared<Image>();
+    if (exactSize) {
+        // Windows.Data.Pdf may rasterize at the system's display scale.
+        // Resample the entire rendered crop to the requested physical pixels.
+        img->area = {0, 0, w, h, 1};
+        if (w != UINT(bounds.cx) || h != UINT(bounds.cy)) {
+            img->area.previewW = UINT(bounds.cx);
+            img->area.previewH = UINT(bounds.cy);
+        }
+    } else {
+        img->area = selectArea(w, h, region, bounds);
+    }
+    img->width = img->area.cols();
+    img->height = img->area.rows();
+    auto &pixels = img->frames.emplace_back().pixels;
+    pixels.resize(checkedSize(img->width, img->height));
+    wicPixels(factory.Get(), frame.Get(), img->area, pixels);
+    img->hasTransparency = hasTransparency(pixels);
+    return img;
+}
+
 // A RAW file can contain a small thumbnail, a camera-rendered JPEG and
 // lossless JPEG sensor data. Only consider ordinary 8-bit display images.
 static size_t findEmbeddedJpeg(const InputFile &file, std::stop_token cancel) {
@@ -628,6 +667,67 @@ static Picture decodeImage(const Path &path, Bytes *source, std::stop_token canc
     return img;
 }
 
+static Picture svgPreview(const InputFile &input, std::stop_token cancel, Region region, SIZE bounds) {
+    if (cancel.stop_requested())
+        throw E_ABORT;
+    if (!input.size())
+        throw E_FAIL;
+    std::string_view xml(reinterpret_cast<const char *>(input.data()), input.size());
+    std::string utf8;
+    if (xml.starts_with("\xef\xbb\xbf"))
+        xml.remove_prefix(3);
+    else if (xml.starts_with("\xff\xfe") || xml.starts_with("\xfe\xff")) {
+        if (xml.size() % 2)
+            throw E_FAIL;
+        wstring wide((xml.size() - 2) / 2, 0);
+        memcpy(wide.data(), xml.data() + 2, xml.size() - 2);
+        if (xml.starts_with("\xfe\xff"))
+            for (auto &c : wide)
+                c = _byteswap_ushort(c);
+        auto convert = [&](char *out, int size) {
+            int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(), int(wide.size()), out, size,
+                                        nullptr, nullptr);
+            if (!n)
+                throw E_FAIL;
+            return n;
+        };
+        utf8.resize(convert(nullptr, 0));
+        convert(utf8.data(), int(utf8.size()));
+        xml = utf8;
+    }
+    std::unique_ptr<lunasvg::Document> doc;
+    try {
+        doc = lunasvg::Document::loadFromData(xml.data(), xml.size());
+    } catch (const std::length_error &) {
+        throw E_OUTOFMEMORY;
+    }
+    if (!doc)
+        throw E_FAIL;
+    float width = doc->width(), height = doc->height();
+    if (!(width > 0 && width <= 1000000 && height > 0 && height <= 1000000))
+        throw E_FAIL;
+    UINT w = UINT(std::max(1L, std::lround(width))), h = UINT(std::max(1L, std::lround(height)));
+    auto img = std::make_shared<Image>();
+    img->designSource = Image::DesignSource::Svg;
+    auto area = img->area = region.w ? selectArea(w, h, region, bounds) : previewRegion(w, h, bounds, true);
+    img->width = area.cols();
+    img->height = area.rows();
+    auto &pixels = img->frames.emplace_back().pixels;
+    pixels.resize(checkedSize(img->width, img->height));
+    if (cancel.stop_requested())
+        throw E_ABORT;
+    // LunaSVG's native premultiplied ARGB32 is BGRA in memory on Windows.
+    // Render directly into the display buffer, preserving the full viewport
+    // for viewBox, gradients and percentages even when drawing a crop.
+    lunasvg::Bitmap bitmap(pixels.data(), int(img->width), int(img->height), int(img->width * 4));
+    float sx = float(img->width) / area.w, sy = float(img->height) / area.h;
+    doc->render(bitmap, lunasvg::Matrix(sx * w / width, 0, 0, sy * h / height, -sx * area.x, -sy * area.y));
+    if (cancel.stop_requested())
+        throw E_ABORT;
+    img->hasTransparency = hasTransparency(pixels);
+    return img;
+}
+
 Picture decode(const ImageFile &file, std::stop_token cancel, Region region, SIZE bounds, bool prefetch,
                const Image *reference, RawMode mode) {
     const Path &path = file.path;
@@ -640,7 +740,14 @@ Picture decode(const ImageFile &file, std::stop_token cancel, Region region, SIZ
     UINT orientation = 0;
     Picture img;
     bool previewFirst = raw && !reference && mode == RawMode::Preview;
-    if (previewFirst) {
+    bool psd = same(path.extension(), L".psd");
+    if (same(path.extension(), L".svg")) {
+        img = svgPreview(InputFile(path, source.get(), 32u << 20), cancel, region, bounds);
+    } else if (psd || same(path.extension(), L".ai")) {
+        InputFile data(path, source.get(), 2ull << 30);
+        img = designPreview(psd, {data.data(), data.size()}, file.archive ? nullptr : &path, cancel,
+                            region, bounds, reference);
+    } else if (previewFirst) {
         try {
             img = embeddedJpeg(path, source.get(), cancel, region, bounds, orientation);
         } catch (HRESULT hr) {
@@ -665,6 +772,12 @@ Picture decode(const ImageFile &file, std::stop_token cancel, Region region, SIZ
         if (!ext.empty())
             ext.erase(0, 1);
         CharUpperBuffW(ext.data(), DWORD(ext.size()));
+        if (img->designSource == Image::DesignSource::Composite)
+            ext += L" 合并预览";
+        else if (img->designSource == Image::DesignSource::FirstPage)
+            ext += L" 第 1 页预览";
+        else if (img->designSource == Image::DesignSource::Thumbnail)
+            ext += L" 内嵌缩略图";
         std::error_code ec;
         auto bytes = source ? source->size() : fs::file_size(path, ec);
         if (!ec)

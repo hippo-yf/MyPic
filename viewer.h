@@ -19,12 +19,20 @@ using Path = fs::path;
 using Bytes = std::vector<BYTE>;
 inline constexpr LPCWSTR rawExtensions[] = {L".cr2", L".cr3", L".nef", L".nrw", L".arw", L".dng",
                                             L".raf", L".rw2", L".orf", L".pef", L".srw", L".raw"};
-inline constexpr auto imageExtensions = [] {
+inline constexpr auto associationExtensions = [] {
     constexpr LPCWSTR common[] = {L".jpg", L".jpeg", L".jpe", L".jfif", L".png", L".bmp", L".gif", L".tiff",
                                   L".tif", L".ico", L".webp", L".heif", L".heic", L".avif", L".wdp", L".jxr"};
     std::array<LPCWSTR, std::size(common) + std::size(rawExtensions)> all{};
     std::copy(std::begin(rawExtensions), std::end(rawExtensions),
               std::copy(std::begin(common), std::end(common), all.begin()));
+    return all;
+}();
+// Project files can be viewed without registering them as Windows image defaults.
+inline constexpr auto imageExtensions = [] {
+    constexpr LPCWSTR previewOnly[] = {L".psd", L".ai", L".svg"};
+    std::array<LPCWSTR, associationExtensions.size() + std::size(previewOnly)> all{};
+    std::copy(std::begin(previewOnly), std::end(previewOnly),
+              std::copy(associationExtensions.begin(), associationExtensions.end(), all.begin()));
     return all;
 }();
 inline bool cameraRaw(const Path &path) {
@@ -51,15 +59,15 @@ struct Frame {
 };
 struct Region {
     UINT x = 0, y = 0, w = 0, h = 0, step = 1;
-    // Whole-image previews may have an arbitrary display size. Detail tiles
-    // use a power-of-two step to preserve source pixel alignment.
+    // Whole-image previews and vector tiles may have any display size.
+    // Raster tiles use a power-of-two step to preserve pixel alignment.
     UINT previewW = 0, previewH = 0;
     bool operator==(const Region &) const = default;
     UINT cols() const { return previewW ? previewW : (w + step - 1) / step; }
     UINT rows() const { return previewH ? previewH : (h + step - 1) / step; }
 };
 inline constexpr size_t previewBudget = 32ull << 20;
-Region previewRegion(UINT width, UINT height, SIZE bounds);
+Region previewRegion(UINT width, UINT height, SIZE bounds, bool scalable = false);
 // A path can be replaced while it is displayed, even with its timestamp preserved.
 struct FileStamp {
     DWORD volume;
@@ -71,7 +79,9 @@ std::optional<FileStamp> fileStamp(const Path &);
 enum class RawMode { Preview, HighQuality };
 struct Image {
     enum class RawSource { None, Decoded, EmbeddedPreview };
+    enum class DesignSource { None, Composite, FirstPage, Thumbnail, Svg };
     RawSource rawSource = RawSource::None;
+    DesignSource designSource = DesignSource::None;
     size_t jpegOffset = 0;
     std::optional<FileStamp> stamp;
     bool animationPreview = false;
@@ -81,6 +91,7 @@ struct Image {
     UINT width = 0, height = 0;
     Region area;
     std::vector<wstring> metadata;
+    bool scalable() const { return designSource == DesignSource::Svg; }
     UINT sourceWidth() const { return area.w ? area.w : width; }
     UINT sourceHeight() const { return area.h ? area.h : height; }
     UINT displayWidth() const { return orientation >= 5 ? sourceHeight() : sourceWidth(); }
@@ -91,7 +102,7 @@ struct Image {
     Region fittedRegion(SIZE bounds, bool rotated = false) const {
         if ((orientation >= 5) != rotated)
             std::swap(bounds.cx, bounds.cy);
-        return previewRegion(sourceWidth(), sourceHeight(), bounds);
+        return previewRegion(sourceWidth(), sourceHeight(), bounds, scalable());
     }
     std::vector<Frame> frames;
     size_t size() const { return size_t(width) * height * 4 * frames.size(); }
@@ -117,8 +128,8 @@ std::shared_ptr<Bytes> archiveData(const ImageFile &, std::stop_token, bool pref
 void trimArchiveData(const ImageFile &, bool keepCurrent);
 Picture decode(const ImageFile &, std::stop_token, Region = {}, SIZE = {}, bool prefetch = false,
                const Image *reference = nullptr, RawMode mode = RawMode::Preview);
-List browse(const Path &, std::stop_token);
-List folderImages(const Path &, std::stop_token);
+List browse(const Path &, std::stop_token, UINT depth = 0);
+List folderImages(const Path &, std::stop_token, UINT depth = 0);
 constexpr UINT loaded = WM_APP + 1, listed = WM_APP + 2, detailed = WM_APP + 3;
 inline bool same(const Path &a, const Path &b) { return !_wcsicmp(a.c_str(), b.c_str()); }
 inline bool sameFile(const ImageFile &a, const ImageFile &b) {

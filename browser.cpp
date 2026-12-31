@@ -68,47 +68,68 @@ static List explorer(const Path &file, std::stop_token stop) {
     return {};
 }
 
-List browse(const Path &file, std::stop_token stop) {
-    try {
-        auto list = explorer(file, stop);
-        if (!list.empty())
-            return list;
-    } catch (HRESULT) {
+List browse(const Path &file, std::stop_token stop, UINT depth) {
+    if (!depth) {
+        try {
+            auto list = explorer(file, stop);
+            if (!list.empty())
+                return list;
+        } catch (HRESULT) {
+        }
     }
-    auto files = folderImages(file.parent_path(), stop);
+    auto files = folderImages(file.parent_path(), stop, depth);
     if (!supported(file))
         files.push_back(file);
     return files;
 }
 
-List folderImages(const Path &folder, std::stop_token stop) {
+List folderImages(const Path &folder, std::stop_token stop, UINT depth) {
     List files;
-    std::error_code ec;
-    for (fs::directory_iterator it(folder, ec), end; !ec && it != end && !stop.stop_requested();
-         it.increment(ec)) {
-        std::error_code err;
-        if (supported(it->path()) && it->is_regular_file(err))
-            files.push_back(it->path());
-    }
-    if (ec && files.empty())
-        throw fs::filesystem_error("Cannot enumerate directory", folder, ec);
-    if (stop.stop_requested())
-        return {};
-    std::sort(files.begin(), files.end(), [&](const auto &a, const auto &b) {
+    auto less = [&](const Path &a, const Path &b) {
         if (stop.stop_requested())
             throw E_ABORT;
-        return StrCmpLogicalW(a.path.c_str(), b.path.c_str()) < 0;
-    });
+        auto order = StrCmpLogicalW(a.c_str(), b.c_str());
+        return order ? order < 0 : a < b;
+    };
+    // Emit each folder's images before visiting its children in natural order.
+    // An explicit stack keeps open directory handles independent of depth.
+    std::vector<std::pair<Path, UINT>> pending{{folder, depth}};
+    while (!pending.empty() && !stop.stop_requested()) {
+        auto [dir, remaining] = std::move(pending.back());
+        pending.pop_back();
+        auto first = files.size(), child = pending.size();
+        std::error_code ec;
+        for (fs::directory_iterator it(dir, ec), end; !ec && it != end && !stop.stop_requested();
+             it.increment(ec)) {
+            std::error_code err;
+            const auto &path = it->path();
+            if (remaining && it->is_directory(err)) {
+                // Never follow junctions or directory symlinks into cycles.
+                if (!(GetFileAttributesW(path.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT))
+                    pending.emplace_back(path, remaining - 1);
+            } else if (supported(path) && it->is_regular_file(err)) {
+                files.push_back(path);
+            }
+        }
+        if (ec && dir == folder && files.empty() && pending.empty())
+            throw fs::filesystem_error("Cannot enumerate directory", dir, ec);
+        if (stop.stop_requested())
+            return {};
+        std::sort(files.begin() + first, files.end(),
+                  [&](const auto &a, const auto &b) { return less(a.path, b.path); });
+        std::sort(pending.begin() + child, pending.end(),
+                  [&](const auto &a, const auto &b) { return less(b.first, a.first); });
+    }
     return files;
 }
 
-void ImageScanner::start(HWND window, Path path, Kind kind) {
+void ImageScanner::start(HWND window, Path path, Kind kind, UINT depth) {
     cancel();
     std::lock_guard lock(mutex);
     if (!worker.joinable())
         worker = std::jthread([this](auto end) { run(end); });
     stop = std::stop_source{};
-    pending = {window, std::move(path), kind};
+    pending = {window, std::move(path), kind, depth};
     ready.notify_one();
 }
 
@@ -148,8 +169,8 @@ void ImageScanner::run(std::stop_token end) {
         bool failed = false;
         try {
             switch (job.kind) {
-            case Kind::File: result = browse(job.path, token); break;
-            case Kind::Folder: result = folderImages(job.path, token); break;
+            case Kind::File: result = browse(job.path, token, job.depth); break;
+            case Kind::Folder: result = folderImages(job.path, token, job.depth); break;
             case Kind::Archive: result = archiveImages(job.path, token); break;
             }
         } catch (...) {

@@ -6,7 +6,7 @@
 #include <deque>
 #include <dwmapi.h>
 
-// Both popups use the same logical pixel grid as the viewer toolbar.
+// Popups use the same logical pixel grid as the viewer toolbar.
 struct PopupStyle {
     Palette c;
     UINT dpi;
@@ -64,9 +64,9 @@ struct PopupStyle {
         SendMessage(child, WM_SETFONT, reinterpret_cast<WPARAM>(id == IDC_PHOTO_PATH ? captionFont : body),
                     FALSE);
     }
-    void centerDialog(HWND dlg) {
+    void centerDialog(HWND dlg, int width = 448, int height = 252) {
         auto owner = GetWindow(dlg, GW_OWNER);
-        auto area = rect(0, 0, 448, 252);
+        auto area = rect(0, 0, width, height);
         AdjustWindowRectExForDpi(&area, DWORD(GetWindowLongPtr(dlg, GWL_STYLE)), FALSE,
                                  DWORD(GetWindowLongPtr(dlg, GWL_EXSTYLE)), dpi);
         RECT ref{};
@@ -78,6 +78,9 @@ struct PopupStyle {
         auto x = std::clamp((ref.left + ref.right - w) / 2, work.left, std::max(work.left, work.right - w));
         auto y = std::clamp((ref.top + ref.bottom - h) / 2, work.top, std::max(work.top, work.bottom - h));
         SetWindowPos(dlg, nullptr, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+        styleFrame(dlg);
+    }
+    void styleFrame(HWND dlg) const {
         BOOL dark = c.dark;
         DWM_WINDOW_CORNER_PREFERENCE corner = DWMWCP_ROUND;
         COLORREF border = nativeColor(c.hover);

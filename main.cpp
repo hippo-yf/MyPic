@@ -20,7 +20,6 @@
 #include <utility>
 #include <windowsx.h>
 
-constexpr UINT wheelSteps[] = {10, 25, 40, 55, 70};
 enum Action {
     Open = 1,
     Prev,
@@ -57,8 +56,13 @@ enum Action {
     InfoAll,
     InfoBasic,
     InfoOff,
-    WheelFirst,
-    WheelLast = WheelFirst + int(std::size(wheelSteps)) - 1,
+    ZoomWheel,
+    ZoomCtrlWheel,
+    ZoomWindowFixed,
+    ZoomWindowFollow,
+    ToggleSubfolders,
+    DepthLimited,
+    DepthAll,
     SlideCurrent,
     SlideBeginning,
     SlidePause,
@@ -66,12 +70,11 @@ enum Action {
     SlideLoop,
     SlideEffectFirst,
     SlideEffectLast = SlideEffectFirst + int(std::size(slideEffects)) - 1,
-    SlideTimeFirst,
-    SlideTimeLast = SlideTimeFirst + int(std::size(slideSeconds)) - 1,
+    OpenSettings,
     ThemeFirst = 100,
     ThemeLast = ThemeFirst + int(std::size(themes)) - 1
 };
-static_assert(SlideTimeLast < ThemeFirst);
+static_assert(OpenSettings < ThemeFirst);
 struct Button {
     Action action;
     LPCWSTR icon;
@@ -89,8 +92,10 @@ constexpr Button buttons[] = {{Minus, L"", L"缩小  −"},
                               {More, L"", L"更多操作"},
                               {Recycle, L"\uE74D", L"移到回收站  Delete"}};
 constexpr int buttonCount = int(std::size(buttons));
+struct SettingsDialog;
 struct App {
     HWND win{};
+    std::unique_ptr<SettingsDialog> settings;
     // Class icons alone are not returned by all WM_GETICON queries.
     HICON bigIcon{}, smallIcon{};
     void setWindowIcons(UINT resolution) {
@@ -142,6 +147,15 @@ struct App {
     bool loading = false;
     int wheelRemainder = 0;
     UINT wheelStep = 25;
+    bool zoomWithCtrl = true, windowFollowsZoom = false;
+    bool resizingForZoom = false;
+    static constexpr UINT_PTR zoomSettleTimer = 9;
+    bool deferRendererSwitch = false;
+    double zoomBaseWidth = 0, zoomBaseHeight = 0;
+    bool includeSubfolders = false, allDepths = false;
+    UINT subfolderDepth = 1;
+    Path browseRoot;
+    bool rescanning = false;
     static constexpr UINT wheelQuietMs = 65;
     int wheelDirection = 0, browseDirection = 1;
     ULONGLONG lastWheelStep = 0;
@@ -257,7 +271,7 @@ struct App {
             auto fitted = pic->fittedRegion(previewBounds(), turns % 2 != 0);
             return fitted == pic->area ? Region{} : fitted;
         }
-        if (pic->previewScale() >= 1 ||
+        if ((!pic->scalable() && pic->previewScale() >= 1) ||
             z <= pic->previewScale() + 1.f / std::max(pic->sourceWidth(), pic->sourceHeight()))
             return {};
         auto inverse = view();
@@ -272,6 +286,24 @@ struct App {
         UINT low = bound(std::ceil(std::max(a.y, b.y)), pic->sourceHeight());
         if (left >= right || top >= low)
             return {};
+        if (pic->scalable()) {
+            // SVG coordinates are logical units. A 16-unit icon can need
+            // thousands of output pixels, so size the margin in screen pixels.
+            UINT margin = UINT(std::ceil(64.f / z));
+            UINT x = left - std::min(left, margin), y = top - std::min(top, margin);
+            UINT w = std::min(right + margin, pic->sourceWidth()) - x;
+            UINT h = std::min(low + margin, pic->sourceHeight()) - y;
+            auto crop = previewRegion(w, h, {std::lround(w * z), std::lround(h * z)}, true);
+            crop.x = x;
+            crop.y = y;
+            if (tile) {
+                auto r = tile->area;
+                if (std::abs(tile->previewScale() - z) * std::max(r.w, r.h) <= 1 &&
+                    r.x <= left && r.y <= top && r.x + r.w >= right && r.y + r.h >= low)
+                    return r;
+            }
+            return crop;
+        }
         UINT step = 1;
         while (step < (1u << 24) && z * step <= .5f)
             step *= 2;
@@ -538,15 +570,69 @@ struct App {
             dx = dy = 0;
         }
     }
+    POINT minWindowSize() const {
+        return borderless() ? POINT{LONG(48 * dpi), LONG(48 * dpi)} : POINT{LONG(448 * dpi), LONG(320 * dpi)};
+    }
+    void resizeForZoom(float nz, float &x, float &y) {
+        RECT r{};
+        MONITORINFO info{sizeof(info)};
+        if (!GetWindowRect(win, &r) || !GetMonitorInfo(MonitorFromWindow(win, MONITOR_DEFAULTTONEAREST), &info))
+            return;
+        auto work = info.rcWork;
+        const double contentW = W, contentH = bottom();
+        const double frameW = r.right - r.left - contentW, frameH = r.bottom - r.top - contentH;
+        // Keep the initial viewport even after hitting a size limit so reversing
+        // a wheel gesture returns to the same size without accumulating rounding.
+        if (zoomBaseWidth == 0) {
+            zoomBaseWidth = contentW / z;
+            zoomBaseHeight = contentH / z;
+        }
+        auto minimum = minWindowSize();
+        auto minScale = std::max((minimum.x - frameW) / zoomBaseWidth, (minimum.y - frameH) / zoomBaseHeight);
+        auto maxScale = std::min((work.right - work.left - frameW) / zoomBaseWidth,
+                                 (work.bottom - work.top - frameH) / zoomBaseHeight);
+        if (maxScale <= 0)
+            return;
+        auto scale = std::clamp(double(nz), std::min(minScale, maxScale), maxScale);
+        auto width = std::lround(zoomBaseWidth * scale + frameW);
+        auto height = std::lround(zoomBaseHeight * scale + frameH);
+        if (width == r.right - r.left && height == r.bottom - r.top)
+            return;
+        auto left = r.left + std::lround(x * (1 - (width - frameW) / contentW));
+        auto top = r.top + std::lround(y * (1 - (height - frameH) / contentH));
+        POINT before{}, after{};
+        ClientToScreen(win, &before);
+        resizingForZoom = true;
+        // No rectangle from the old zoom is valid at the new scale.
+        SetWindowPos(win, nullptr, std::clamp(left, work.left, work.right - width),
+                     std::clamp(top, work.top, work.bottom - height), width, height,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+        resizingForZoom = false;
+        ClientToScreen(win, &after);
+        x += before.x - after.x;
+        y += before.y - after.y;
+        if (borderMode == BorderFollow)
+            followLength = LONG(std::max(W, H));
+    }
     void zoom(float value, float x, float y) {
         if (!pic || !(z > 0) || !std::isfinite(value))
             return;
-        float nz = std::clamp(value, 0.001f, 128.f);
-        dx = x - W / 2 - (x - W / 2 - dx) * nz / z;
-        dy = y - bottom() / 2 - (y - bottom() / 2 - dy) * nz / z;
+        float limit = pic->scalable() ? std::max(128.f, 8192.f / std::max(iw(), ih())) : 128.f;
+        float nz = std::clamp(value, 0.001f, limit);
+        const float oldW = W, oldH = H;
+        float offsetX = (x - W / 2 - dx) * nz / z, offsetY = (y - bottom() / 2 - dy) * nz / z;
         fit = false;
+        bool follow = windowFollowsZoom && !full && !IsZoomed(win) && !IsIconic(win) && W > 0 && bottom() > 0;
+        if (follow && nz != z)
+            resizeForZoom(nz, x, y);
+        dx = follow && iw() * nz <= W + 1 ? 0 : x - W / 2 - offsetX;
+        dy = follow && ih() * nz <= bottom() + 1 ? 0 : y - bottom() / 2 - offsetY;
         z = nz;
         redraw();
+        // WM_SIZE is synchronous, WM_PAINT normally waits for the input queue
+        // to empty. Present the completed transform before the next resize.
+        if ((W != oldW || H != oldH) && IsWindowVisible(win))
+            UpdateWindow(win);
     }
     void title() {
         wstring name;
@@ -584,7 +670,7 @@ struct App {
         if (!slides.active || slides.paused || loading || files.size() < 2 || trackingMenu ||
             !W || !H || IsIconic(win) || !IsWindowEnabled(win))
             return;
-        UINT ms = slides.seconds * 1000;
+        UINT ms = slides.intervalMs;
         slides.due = GetTickCount64() + ms;
         SetTimer(win, Slideshow::advanceTimer, ms, nullptr);
     }
@@ -648,9 +734,6 @@ struct App {
         else if (a >= SlideEffectFirst && a <= SlideEffectLast) {
             endTransition();
             slides.effect = SlideEffect(a - SlideEffectFirst);
-        } else if (a >= SlideTimeFirst && a <= SlideTimeLast) {
-            slides.seconds = slideSeconds[a - SlideTimeFirst];
-            armSlides();
         }
         slides.save(preferences);
     }
@@ -686,6 +769,7 @@ struct App {
         request(steps > 0 ? 1 : -1, wheel, std::abs(steps) > 1);
     }
     void resetView(bool preserveTransform = false) {
+        zoomBaseWidth = 0;
         schedule({});
         infoLayout = {};
         g.bitmap.Reset();
@@ -801,6 +885,13 @@ struct App {
         welcomeMark.clear();
         loader.request(win, files[index], rawMode, {}, previewBounds(), burst && !wheel);
     }
+    UINT scanDepth() const { return !includeSubfolders ? 0 : allDepths ? UINT_MAX : subfolderDepth; }
+    void rescanFolder() {
+        if (browsingArchive || browseRoot.empty())
+            return;
+        rescanning = true;
+        scanner.start(win, browseRoot, ImageScanner::Kind::Folder, scanDepth());
+    }
     void open(Path path, size_t restoreMember = detachedFrame) {
         stopSlides(false);
         refreshMember.clear();
@@ -822,6 +913,10 @@ struct App {
             path = absolute.lexically_normal();
         bool folder = fs::is_directory(path, ec);
         browsingArchive = !folder && isArchive(path);
+        rescanning = false;
+        bool keepRoot = restoreMember != detachedFrame && scanDepth() && !browseRoot.empty() && !browsingArchive;
+        if (!keepRoot)
+            browseRoot = browsingArchive ? Path{} : folder ? path : path.parent_path();
         if (folder || browsingArchive)
             files.clear();
         else
@@ -829,7 +924,11 @@ struct App {
         index = 0;
         request();
         using Kind = ImageScanner::Kind;
-        scanner.start(win, std::move(path), browsingArchive ? Kind::Archive : folder ? Kind::Folder : Kind::File);
+        if (keepRoot)
+            scanner.start(win, browseRoot, Kind::Folder, scanDepth());
+        else
+            scanner.start(win, std::move(path), browsingArchive ? Kind::Archive : folder ? Kind::Folder : Kind::File,
+                          scanDepth());
     }
     void chooseFolder() {
         ComPtr<IFileOpenDialog> dialog;
@@ -861,13 +960,11 @@ struct App {
         static const auto filter = [] {
             wstring s = L"图片和压缩包";
             s.push_back(0);
-            for (auto ext : imageExtensions) {
+            for (auto ext : formatExtensions) {
                 s += L"*";
                 s += ext;
                 s += L";";
             }
-            for (auto ext : archiveExtensions)
-                s += wstring(L"*") + ext + L";";
             s.back() = 0;
             s += L"所有文件";
             s.push_back(0);
@@ -1045,22 +1142,35 @@ struct App {
             m.add(show, SlideCurrent, L"从当前图片开始", L"\uE768", L"F6");
         }
         m.add(show, SlideBeginning, L"从头开始", L"\uE892", L"Shift+F6");
-        m.add(show, 0, L"");
-        auto effects = m.branch(L"过渡动画", L"\uE8B1", slideEffects[UINT(slides.effect)], show);
-        for (UINT i = 0; i < std::size(slideEffects); ++i)
-            m.add(effects, SlideEffectFirst + i, slideEffects[i], L"", L"", UINT(slides.effect) == i);
-        auto duration = [](UINT seconds) { return std::to_wstring(seconds) + L" 秒"; };
-        auto interval = m.branch(L"切换间隔", L"\uE823", duration(slides.seconds).c_str(), show);
-        for (UINT i = 0; i < std::size(slideSeconds); ++i)
-            m.add(interval, SlideTimeFirst + i, duration(slideSeconds[i]).c_str(), L"", L"",
-                  slides.seconds == slideSeconds[i]);
-        m.add(show, SlideLoop, L"循环放映", L"\uE8EE", L"", slides.loop);
+    }
+    void showSettings();
+    void refreshSettings();
+    bool selected(Action a) const {
+        if (a >= ThemeFirst && a <= ThemeLast)
+            return themeIndex == UINT(a - ThemeFirst);
+        if (a >= InfoAll && a <= InfoOff)
+            return infoMode == a;
+        if (a == ZoomWheel || a == ZoomCtrlWheel)
+            return zoomWithCtrl == (a == ZoomCtrlWheel);
+        if (a == ZoomWindowFixed || a == ZoomWindowFollow)
+            return windowFollowsZoom == (a == ZoomWindowFollow);
+        if (a == DepthLimited || a == DepthAll)
+            return allDepths == (a == DepthAll);
+        if (a == ToggleSubfolders)
+            return includeSubfolders;
+        if (a >= SlideEffectFirst && a <= SlideEffectLast)
+            return UINT(slides.effect) == UINT(a - SlideEffectFirst);
+        return (a == RawPreview && rawMode == RawMode::Preview) ||
+               (a == RawHighQuality && rawMode == RawMode::HighQuality) ||
+               (a == TogglePreload && preload) || (a == SlideLoop && slides.loop);
     }
     void populateMenu(ActionsMenu &m) const {
         auto root = m.root;
         m.add(root, Open, L"打开图片…", L"\uEB9F", L"Ctrl+O");
         m.add(root, OpenFolder, L"打开文件夹…", L"\uE8E5", L"Ctrl+Shift+O");
         if (!files.empty()) {
+            m.add(root, Refresh, L"重新加载", L"\uE72C", L"F5");
+
             m.separator();
             m.add(root, Prev, L"上一张", L"\uE76B", L"←");
             m.add(root, Next, L"下一张", L"\uE76C", L"→");
@@ -1068,6 +1178,8 @@ struct App {
             if (pic && pic->frames.size() > 1)
                 m.add(root, Pause, paused ? L"播放动图" : L"暂停动图", paused ? L"\uE768" : L"\uE769",
                       slides.active ? L"" : L"空格");
+
+            m.separator();
             auto scale = m.branch(L"缩放方式", L"\uE71E");
             m.add(scale, Fit, L"适应窗口", L"\uE9A6", L"0");
             m.add(scale, Actual, L"原始尺寸", L"", L"1");
@@ -1078,32 +1190,9 @@ struct App {
             m.add(rotate, Right, L"向右旋转", L"", L"R");
             m.add(rotate, Mirror, L"水平翻转", L"", L"X");
             m.add(rotate, Vertical, L"垂直翻转", L"", L"Y");
-            m.separator();
-            m.add(root, Copy, browsingArchive ? L"复制压缩包路径" : L"复制文件路径", L"\uE8C8", L"Ctrl+C");
-            m.add(root, Locate, L"在资源管理器中显示", L"\uE838", L"Ctrl+E");
-            m.add(root, Properties, browsingArchive ? L"压缩包属性" : L"文件属性", L"\uE946", L"Alt+Enter");
-            m.add(root, Refresh, L"重新加载", L"\uE72C", L"F5");
         }
+
         m.separator();
-        constexpr LPCWSTR modes[] = {L"完整", L"精简", L"隐藏"};
-        auto infoMenu = m.branch(L"元信息", L"\uE8A5", modes[infoMode - InfoAll]);
-        m.add(infoMenu, InfoAll, L"显示元信息", L"", L"", infoMode == InfoAll);
-        m.add(infoMenu, InfoBasic, L"精简信息", L"", L"", infoMode == InfoBasic);
-        m.add(infoMenu, InfoOff, L"不显示元信息", L"", L"", infoMode == InfoOff);
-        auto steps = m.branch(L"Ctrl + 滚轮缩放", L"\uE8A3", (std::to_wstring(wheelStep) + L"%").c_str());
-        for (UINT i = 0; i < std::size(wheelSteps); ++i)
-            m.add(steps, WheelFirst + i, (std::to_wstring(wheelSteps[i]) + L"%").c_str(), L"",
-                  wheelSteps[i] == 25 ? L"默认" : L"", wheelStep == wheelSteps[i]);
-        auto themeName = wstring(colors.name);
-        auto choices = m.branch(L"颜色主题", L"\uE790", themeName.substr(0, themeName.find(L' ')).c_str());
-        for (UINT i = 0; i < std::size(themes); ++i)
-            m.add(choices, ThemeFirst + i, themes[i].name, L"", L"", i == themeIndex, themes[i].accent);
-        m.add(root, TogglePreload, L"预加载下一张", L"\uE896", L"", preload);
-        bool preview = rawMode == RawMode::Preview;
-        auto raw = m.branch(L"RAW 加载方式", L"\uE722", preview ? L"预览" : L"高清");
-        m.add(raw, RawPreview, L"预览", L"", L"默认", preview);
-        m.add(raw, RawHighQuality, L"高清", L"", L"", !preview);
-        m.add(root, SetDefaults, L"重置默认打开方式…", L"\uE713");
         m.add(root, Full, full ? L"退出全屏" : L"全屏", full ? L"\uE73F" : L"\uE740", L"F11");
         if (!full) {
             constexpr LPCWSTR names[] = {L"关闭", L"固定窗口比例", L"窗口跟随图片"};
@@ -1112,6 +1201,16 @@ struct App {
                 m.add(frameMenu, mode, names[mode - BorderOff], L"", L"", mode == borderMode);
         }
         m.add(root, PinWindow, L"窗口置顶", L"\uE718", L"", pinned());
+
+        if (!files.empty()) {
+            m.separator();
+            m.add(root, Copy, browsingArchive ? L"复制压缩包路径" : L"复制文件路径", L"\uE8C8", L"Ctrl+C");
+            m.add(root, Locate, L"在资源管理器中显示", L"\uE838", L"Ctrl+E");
+            m.add(root, Properties, browsingArchive ? L"压缩包属性" : L"文件属性", L"\uE946", L"Alt+Enter");
+        }
+
+        m.separator();
+        m.add(root, OpenSettings, L"设置…", L"\uE713");
         m.add(root, About, L"关于和更新", L"\uE946", currentVersion);
     }
     bool pinned() const { return (GetWindowLongPtr(win, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0; }
@@ -1200,6 +1299,7 @@ struct App {
         if (mode == rawMode)
             return;
         rawMode = mode;
+        refreshSettings();
         if (!preferences.empty())
             WritePrivateProfileStringW(L"View", L"RawHighQuality", mode == RawMode::HighQuality ? L"1" : L"0",
                                        preferences.c_str());
@@ -1220,8 +1320,48 @@ struct App {
             preloadNext();
         }
     }
+    void saveView(LPCWSTR key, UINT value) const {
+        if (!preferences.empty())
+            WritePrivateProfileStringW(L"View", key, std::to_wstring(value).c_str(), preferences.c_str());
+    }
+    void readControls() {
+        auto get = [&](LPCWSTR key, UINT fallback) {
+            return GetPrivateProfileIntW(L"View", key, fallback, preferences.c_str());
+        };
+        auto step = get(L"WheelZoomPercent", 25);
+        wheelStep = step <= 100 ? step : 25;
+        zoomWithCtrl = get(L"ZoomWithCtrl", 1) != 0;
+        windowFollowsZoom = get(L"WindowFollowsZoom", 0) == 1;
+        includeSubfolders = get(L"IncludeSubfolders", 0) == 1;
+        allDepths = get(L"AllDepths", 0) == 1;
+        UINT depth = get(L"SubfolderDepth", 1);
+        subfolderDepth = depth && depth <= INT_MAX ? depth : 1;
+    }
+    void setSubfolderDepth(UINT depth) {
+        if (!depth || depth > INT_MAX || subfolderDepth == depth)
+            return;
+        subfolderDepth = depth;
+        saveView(L"SubfolderDepth", depth);
+        if (includeSubfolders && !allDepths)
+            rescanFolder();
+    }
+    void setWheelStep(UINT percent, bool save = true) {
+        wheelStep = std::min(percent, 100u);
+        if (save)
+            saveView(L"WheelZoomPercent", wheelStep);
+    }
+    void setSlideInterval(UINT ms, bool save = true) {
+        ms = std::clamp(ms, Slideshow::minMs, Slideshow::maxMs);
+        ms = (ms + Slideshow::stepMs / 2) / Slideshow::stepMs * Slideshow::stepMs;
+        if (slides.intervalMs != ms) {
+            slides.intervalMs = ms;
+            armSlides();
+        }
+        if (save)
+            slides.save(preferences);
+    }
     void action(Action a) {
-        if (a >= SlideCurrent && a <= SlideTimeLast)
+        if (a >= SlideCurrent && a <= SlideEffectLast)
             return slideAction(a);
         if (a == RawPreview || a == RawHighQuality)
             return setRawMode(a == RawPreview ? RawMode::Preview : RawMode::HighQuality);
@@ -1239,15 +1379,31 @@ struct App {
         }
         if (a == About)
             return AboutDialog(win, colors, updateCheck).show(win);
-        if (a == SetDefaults)
-            return configureDefaults(win);
+        if (a == OpenSettings)
+            return showSettings();
         if (a == Recycle)
             return deleteCurrent();
-        if (a >= WheelFirst && a <= WheelLast) {
-            wheelStep = wheelSteps[a - WheelFirst];
-            if (!preferences.empty())
-                WritePrivateProfileStringW(L"View", L"WheelZoomPercent", std::to_wstring(wheelStep).c_str(),
-                                           preferences.c_str());
+        if (a == ZoomWheel || a == ZoomCtrlWheel) {
+            wheelRemainder = 0;
+            zoomWithCtrl = a == ZoomCtrlWheel;
+            return saveView(L"ZoomWithCtrl", zoomWithCtrl);
+        }
+        if (a == ZoomWindowFixed || a == ZoomWindowFollow) {
+            windowFollowsZoom = a == ZoomWindowFollow;
+            zoomBaseWidth = 0;
+            return saveView(L"WindowFollowsZoom", windowFollowsZoom);
+        }
+        if (a >= ToggleSubfolders && a <= DepthAll) {
+            auto before = scanDepth();
+            if (a == ToggleSubfolders) {
+                includeSubfolders = !includeSubfolders;
+                saveView(L"IncludeSubfolders", includeSubfolders);
+            } else {
+                allDepths = a == DepthAll;
+                saveView(L"AllDepths", allDepths);
+            }
+            if (before != scanDepth())
+                rescanFolder();
             return;
         }
         if (a >= ThemeFirst && a <= ThemeLast) {
@@ -1259,6 +1415,7 @@ struct App {
         }
         if (a >= InfoAll && a <= InfoOff) {
             infoMode = a;
+            zoomBaseWidth = 0;
             if (!preferences.empty())
                 WritePrivateProfileStringW(L"View", L"Metadata", std::to_wstring(a - InfoAll).c_str(),
                                            preferences.c_str());
@@ -1338,6 +1495,7 @@ struct App {
             return;
         switch (a) {
         case Fit:
+            zoomBaseWidth = 0;
             fit = true;
             break;
         case FitWidth:
@@ -1345,6 +1503,11 @@ struct App {
         case Actual:
             if (W <= 0 || bottom() <= 0)
                 return;
+            zoomBaseWidth = 0;
+            if (a == Actual && windowFollowsZoom) {
+                dx = dy = 0;
+                return zoom(1, W / 2, bottom() / 2);
+            }
             fit = false;
             dx = dy = 0;
             z = a == Actual ? 1 : a == FitWidth ? W / iw() : bottom() / ih();
@@ -1497,10 +1660,11 @@ struct App {
         bool sharp = tile && tile->area == wanted && g.detail;
         auto area = sharp ? tile->area : Region{0, 0, pic->sourceWidth(), pic->sourceHeight()};
         auto dest = RectF(float(area.x), float(area.y), float(area.x + area.w), float(area.y + area.h));
-        float scale = sharp ? z * area.step : z / pic->previewScale();
+        float scale = sharp ? (pic->scalable() ? z / tile->previewScale() : z * area.step) : z / pic->previewScale();
         float cell = (sharp ? tile : pic)->hasTransparency && z > 0 ? std::round(10.f * dpi) / z : 0;
         return {sharp ? g.detail : g.bitmap, view(), dest, scale, cell, W, bottom()};
     }
+    bool preferGpu() const { return W * H > (g.gpuRequested ? 2300000 : 2600000); }
     void paint(const RECT *dirty = nullptr) {
         if (!W || !H)
             return;
@@ -1511,7 +1675,7 @@ struct App {
         fullPaint = false;
         // Avoid destroying and recreating both devices on every resize tick
         // near the switching threshold.
-        bool useGpu = W * H > (g.gpuRequested ? 2300000 : 2600000);
+        bool useGpu = deferRendererSwitch && g.dc ? g.gpuRequested : preferGpu();
         if (g.dc && useGpu != g.gpuRequested && !g.outgoing.image) {
             schedule({});
             g = Graphics{};
@@ -1620,9 +1784,7 @@ struct App {
                 preload = GetPrivateProfileIntW(L"View", L"Preload", 1, preferences.c_str()) != 0;
                 rawMode = readRawMode(preferences);
                 slides.read(preferences);
-                auto step = GetPrivateProfileIntW(L"View", L"WheelZoomPercent", 25, preferences.c_str());
-                if (std::find(std::begin(wheelSteps), std::end(wheelSteps), step) != std::end(wheelSteps))
-                    wheelStep = step;
+                readControls();
                 auto mode = GetPrivateProfileIntW(L"View", L"Metadata", 0, preferences.c_str());
                 if (mode <= 2)
                     infoMode = Action(InfoAll + mode);
@@ -1646,6 +1808,13 @@ struct App {
             List found;
             if (!scanner.take(UINT(wp), found))
                 return 0;
+            bool changedScope = std::exchange(rescanning, false);
+            if (changedScope && !files.empty() && !lp && found.empty()) {
+                stopSlides(false);
+                files.clear();
+                displayedIndex = index = 0;
+                request();
+            }
             if (files.empty()) {
                 if (found.empty()) {
                     KillTimer(win, 3);
@@ -1671,16 +1840,35 @@ struct App {
                     request();
                 }
             } else {
-                auto it = std::find_if(found.begin(), found.end(),
-                                       [&](auto &path) { return sameFile(path, files[index]); });
-                if (it != found.end()) {
-                    index = it - found.begin();
+                auto locate = [&](size_t old) {
+                    if (old >= files.size())
+                        return detachedFrame;
+                    auto it = std::find_if(found.begin(), found.end(),
+                                           [&](const auto &file) { return sameFile(file, files[old]); });
+                    return it == found.end() ? detachedFrame : size_t(it - found.begin());
+                };
+                auto target = locate(index);
+                if (target != detachedFrame) {
+                    displayedIndex = loading && pic ? locate(displayedIndex) : target;
+                    index = target;
                     files = std::move(found);
-                    if (!loading)
-                        displayedIndex = index;
+                    if (changedScope) {
+                        if (slides.active && files.size() < 2)
+                            stopSlides(false);
+                        else
+                            armSlides();
+                    }
                     preloadNext();
                     title();
                     redraw();
+                } else if (changedScope && !lp && !found.empty()) {
+                    // The current file was below the newly selected depth.
+                    files = std::move(found);
+                    index = 0;
+                    displayedIndex = detachedFrame;
+                    if (files.size() < 2)
+                        stopSlides(false);
+                    request();
                 }
             }
             return 0;
@@ -1726,6 +1914,9 @@ struct App {
                           : hr == E_OUTOFMEMORY ? L"图片或动画超出解码内存限制"
                           : hr == HRESULT_FROM_WIN32(ERROR_FILE_INVALID) ? L"加载时文件已更改，请按 F5 重新加载"
                           : browsingArchive && hr == E_ACCESSDENIED ? L"暂不支持加密图片"
+                          : same(files[index].path.extension(), L".psd") ? L"无法预览 PSD，请开启「最大兼容性」后重新保存"
+                          : same(files[index].path.extension(), L".ai") ? L"无法预览 AI，请勾选「创建 PDF 兼容文件」后重新保存"
+                          : same(files[index].path.extension(), L".svg") ? L"无法打开 SVG，请检查文件内容和画布尺寸"
                           : cameraRaw(files[index].path) ? L"无法读取 RAW，请检查文件或安装 RAW 图像扩展"
                                                 : L"无法打开图片，请检查文件或系统解码器";
                 followPicture();
@@ -1782,6 +1973,13 @@ struct App {
             return 0;
         }
         case WM_TIMER:
+            if (wp == zoomSettleTimer) {
+                KillTimer(win, zoomSettleTimer);
+                deferRendererSwitch = false;
+                if (g.dc && preferGpu() != g.gpuRequested)
+                    redraw();
+                return 0;
+            }
             if (wp == Slideshow::advanceTimer) {
                 advanceSlide();
                 return 0;
@@ -1893,8 +2091,7 @@ struct App {
             }
             break;
         case WM_GETMINMAXINFO:
-            reinterpret_cast<MINMAXINFO *>(lp)->ptMinTrackSize =
-                borderless() ? POINT{LONG(48 * dpi), LONG(48 * dpi)} : POINT{LONG(448 * dpi), LONG(320 * dpi)};
+            reinterpret_cast<MINMAXINFO *>(lp)->ptMinTrackSize = minWindowSize();
             return 0;
         case WM_DPICHANGED: {
             setWindowIcons(HIWORD(wp));
@@ -1914,6 +2111,13 @@ struct App {
             }
             break;
         case WM_SIZE:
+            if (!resizingForZoom) {
+                zoomBaseWidth = 0;
+                if (deferRendererSwitch) {
+                    KillTimer(win, zoomSettleTimer);
+                    deferRendererSwitch = false;
+                }
+            }
             captionVisible = false;
             captionHot = -1;
             W = LOWORD(lp);
@@ -1938,12 +2142,26 @@ struct App {
                 armSlides();
             if (preload && !loading && files.size() > 1)
                 SetTimer(win, 6, 180, nullptr);
+            if (resizingForZoom) {
+                // Avoid rebuilding the device and reuploading the image while
+                // successive wheel steps cross the GPU size threshold.
+                if (g.dc && (deferRendererSwitch || preferGpu() != g.gpuRequested))
+                    deferRendererSwitch = SetTimer(win, zoomSettleTimer, 160, nullptr) != 0;
+                return 0; // zoom() still has to translate the cursor and update z.
+            }
             adapt();
             redraw();
             return 0;
+        case WM_ERASEBKGND:
+            // Both the welcome screen and Direct2D cover the entire dirty area.
+            return TRUE;
         case WM_PAINT: {
             PAINTSTRUCT ps;
             BeginPaint(win, &ps);
+            if (resizingForZoom) {
+                EndPaint(win, &ps);
+                return 0;
+            }
             try {
                 if (files.empty() || (!pic && loading && !g.dc))
                     welcome(ps.hdc);
@@ -1966,8 +2184,10 @@ struct App {
         }
         case WM_MOUSEWHEEL: {
             int delta = GET_WHEEL_DELTA_WPARAM(wp);
-            if (GET_KEYSTATE_WPARAM(wp) & MK_CONTROL) {
+            if (bool(GET_KEYSTATE_WPARAM(wp) & MK_CONTROL) == zoomWithCtrl) {
                 wheelRemainder = 0;
+                if (!wheelStep || !delta)
+                    return 0;
                 ScreenToClient(win, &p);
                 zoom(z * std::pow(1.f + wheelStep / 100.f, float(delta) / WHEEL_DELTA), float(p.x),
                      float(p.y));
@@ -2214,6 +2434,8 @@ struct App {
     }
 };
 
+#include "settings.h"
+
 static LRESULT CALLBACK windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto app = reinterpret_cast<App *>(GetWindowLongPtr(hwnd, GWLP_USERDATA));
     if (msg == WM_NCCREATE) {
@@ -2255,6 +2477,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     ShowWindow(hwnd, show);
     MSG msg;
     while (GetMessage(&msg, nullptr, 0, 0) > 0) {
+        if (app.settings && app.settings->translate(msg))
+            continue;
         TranslateMessage(&msg);
         DispatchMessage(&msg);
     }
