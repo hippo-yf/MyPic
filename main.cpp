@@ -1751,7 +1751,8 @@ struct App {
         // A failed decode still has a position in the list and a valid neighbour.
         if (preload && !loading && files.size() > 1 && !IsIconic(win) && W && H) {
             // Keep the last view and prepare the next one in the browsing direction.
-            loader.prefetch(files[wrapped(slides.active ? 1 : browseDirection)], previewBounds(), rawMode);
+            int direction = slides.active ? 1 : browseDirection;
+            loader.prefetch(files[wrapped(direction)], previewBounds(), rawMode, direction);
         }
     }
     void loadTarget(int direction, bool burst, bool wheel) {

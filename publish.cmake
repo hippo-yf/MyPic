@@ -1,10 +1,11 @@
 cmake_minimum_required(VERSION 3.22)
 set(root "${CMAKE_CURRENT_LIST_DIR}")
 set(bin "${root}/Bin")
-file(MAKE_DIRECTORY "${bin}/licenses")
+file(MAKE_DIRECTORY "${bin}/licenses" "${bin}/artwork")
 file(LOCK "${root}/build/viewer-publish.lock" GUARD PROCESS TIMEOUT 30)
 file(COPY_FILE "${root}/deps/7zip/7z.dll" "${bin}/7z.dll" ONLY_IF_DIFFERENT)
-foreach(name IN ITEMS LICENSE README.md integration.ps1)
+foreach(name IN ITEMS LICENSE README.md integration.ps1
+        artwork/viewer.png artwork/screenshot.png artwork/settings-windows-11-blue.png)
     file(COPY_FILE "${root}/${name}" "${bin}/${name}" ONLY_IF_DIFFERENT)
 endforeach()
 file(GLOB licenses LIST_DIRECTORIES false "${root}/deps/licenses/*")

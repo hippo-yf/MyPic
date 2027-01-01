@@ -1,4 +1,3 @@
-#define MYPIC_TEST
 #include "main.cpp"
 #include <cstring>
 #include <fstream>
@@ -2183,6 +2182,34 @@ int wmain(int argc, wchar_t **argv) {
             return 177;
         return diff / cover->size() < 3 ? 0 : 163;
     }
+    if (argc == 3 && wstring(argv[1]) == L"--archive-fallback") {
+        // A folder scan opens the reader on demand. Only the third member
+        // has a bad checksum, so a single read of the second must succeed.
+        Apartment com;
+        auto pages = archiveImages(argv[2], {}, 0);
+        if (pages.size() != 3)
+            return 329;
+        auto batch = retainArchiveBatch(pages[1], 1);
+        auto bytes = archiveData(pages[1], {}, true);
+        if (!batch || !bytes || archiveExtractCalls != 2 || archiveBatchBytes(pages[1]) != bytes->size())
+            return 330;
+        std::stop_source cancelled;
+        cancelled.request_stop();
+        try {
+            archiveData(pages[1], cancelled.get_token(), false);
+            return 331;
+        } catch (HRESULT hr) {
+            if (hr != E_ABORT)
+                return 332;
+        }
+        if (archiveData(pages[1], {}, false) != bytes || archiveExtractCalls != 2)
+            return 333;
+        try {
+            archiveData(pages[2], {}, false);
+            return 334;
+        } catch (HRESULT) {}
+        return 0;
+    }
     bool largeStill = argc == 3 && wstring(argv[1]) == L"--large-still";
     bool zoomTest = largeStill || (argc == 3 && (wstring(argv[1]) == L"--zoom-check" ||
                                                  wstring(argv[1]) == L"--zoom-check-hd"));
@@ -2194,7 +2221,8 @@ int wmain(int argc, wchar_t **argv) {
     bool preloadTest = argc == 3 && (wstring(argv[1]) == L"--preload-check" || wstring(argv[1]) == L"--preload-check-hd");
     bool archiveLimit = argc == 3 && wstring(argv[1]) == L"--archive-limit";
     bool archiveError = archiveLimit || (argc == 3 && wstring(argv[1]) == L"--archive-error");
-    bool archiveTest = archiveError || (argc == 3 && wstring(argv[1]) == L"--archive-check");
+    bool archiveWalk = argc == 3 && wstring(argv[1]) == L"--archive-walk";
+    bool archiveTest = archiveError || archiveWalk || (argc == 3 && wstring(argv[1]) == L"--archive-check");
     bool mixedTest = argc == 3 && wstring(argv[1]) == L"--mixed-folders";
     bool perf = argc == 3 && wstring(argv[1]) == L"--benchmark";
     if (!perf && !mixedTest && !preloadTest && !rawWheel && !rawModeTest && !zoomTest && !playbackTest &&
@@ -4214,6 +4242,67 @@ int wmain(int argc, wchar_t **argv) {
         }
         if (!app.pic || app.files.empty())
             return 137;
+        if (archiveWalk) {
+            app.preferences.clear();
+            auto checkPage = [&](int page, int direction) {
+                if (!wait([&] { return !app.loading; }) || !app.pic || int(app.index) != page ||
+                    app.pic->frames.front().pixels[2] != page)
+                    return false;
+                return wait([&] { return app.loader.hasPreview(app.files[app.wrapped(direction)], app.previewBounds()); });
+            };
+            if (app.files.size() != 40 || !checkPage(0, 1))
+                return 318;
+            auto report = [&](const char *phase) {
+                std::cout << phase << " calls=" << archiveExtractCalls << " visited=" << archiveVisited
+                          << " bytes=" << archiveReadBytes << " cache=" << archiveBatchBytes(app.files[app.index])
+                          << std::endl;
+            };
+            for (int page = 1; page <= 31; ++page) {
+                app.action(Next);
+                if (!checkPage(page, 1))
+                    return 319;
+            }
+            report("forward");
+            for (int page = 30; page >= 16; --page) {
+                app.action(Prev);
+                if (!checkPage(page, -1))
+                    return 320;
+            }
+            report("reverse");
+            for (int page = 17; page <= 31; ++page) {
+                app.action(Next);
+                if (!checkPage(page, 1))
+                    return 321;
+            }
+            report("revisit");
+            auto old = app.files[app.index];
+            bool cached = archiveBatchBytes(old) != 0;
+            app.action(TogglePreload);
+            if (app.preload || archiveBatchBytes(old) || app.loader.prefetchedBytes())
+                return 322;
+            auto before = archiveExtractCalls.load();
+            app.action(Next);
+            if (!wait([&] { return !app.loading; }) || !app.pic || app.index != 32 ||
+                app.pic->frames.front().pixels[2] != 32 || archiveExtractCalls != before + 1 || archiveBatchBytes(old))
+                return 323;
+            app.action(TogglePreload);
+            if (!checkPage(32, 1) || bool(archiveBatchBytes(old)) != cached)
+                return 324;
+            SendMessage(hwnd, WM_SIZE, SIZE_MINIMIZED, 0);
+            if (archiveBatchBytes(old) || app.loader.prefetchedBytes())
+                return 325;
+            SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(client.right, client.bottom));
+            if (!checkPage(32, 1))
+                return 326;
+            app.action(Refresh);
+            if (!checkPage(32, 1) || app.files[32].archive == old.archive || archiveBatchBytes(old))
+                return 327;
+            SendMessage(hwnd, WM_KEYDOWN, VK_END, 0);
+            if (!checkPage(39, -1))
+                return 328;
+            DestroyWindow(hwnd);
+            return 0;
+        }
         ActionsMenu archiveMenu(app.colors, 96);
         app.populateMenu(archiveMenu);
         if (!menuTest(app, archiveMenu))

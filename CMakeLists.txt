@@ -45,4 +45,5 @@ foreach(prop COMPILE_FEATURES COMPILE_DEFINITIONS COMPILE_OPTIONS INCLUDE_DIRECT
   get_target_property(value ViewerApp ${prop})
   set_property(TARGET ViewerTest PROPERTY ${prop} "${value}")
 endforeach()
+target_compile_definitions(ViewerTest PRIVATE MYPIC_TEST)
 

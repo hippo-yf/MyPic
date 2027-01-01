@@ -10,6 +10,8 @@ constexpr size_t maxMember = 256ull << 20;
 constexpr size_t maxPackedTar = 512ull << 20;
 constexpr size_t maxNames = 16ull << 20;
 constexpr UINT maxItems = 200000;
+constexpr UINT batchRadius = 8;
+constexpr size_t maxBatchBytes = 16ull << 20;
 // Handler IDs exported by the bundled 7z.dll.
 enum Format : BYTE { Zip = 1, BZip2 = 2, Rar = 3, SevenZip = 7, Xz = 0x0c, Zstd = 0x0e,
                      Rar5 = 0xcc, Tar = 0xee, GZip = 0xef };
@@ -117,6 +119,9 @@ class Input final : public Callback<Input, IInStream, IID_IInStream, IID_ISequen
             }
         } else if (!ReadFile(file, data, size, &n, nullptr))
             return HRESULT_FROM_WIN32(GetLastError());
+#ifdef MYPIC_TEST
+        archiveReadBytes += n;
+#endif
         if (done)
             *done = n;
         return S_OK;
@@ -179,31 +184,53 @@ class Output final : public Callback<Output, ISequentialOutStream, IID_ISequenti
     }
 };
 
+struct Neighbour {
+    UInt32 index;
+    ComPtr<Output> output;
+    bool ok = false;
+};
+
 class Extract final : public Callback<Extract, IArchiveExtractCallback, IID_IArchiveExtractCallback, IID_IProgress> {
   public:
     ComPtr<Output> output;
     UInt32 target{};
     bool current = false, ok = false;
+    std::vector<Neighbour> *neighbours = nullptr;
+    Neighbour *active = nullptr;
     HRESULT STDMETHODCALLTYPE SetTotal(UInt64) noexcept override { return S_OK; }
     HRESULT STDMETHODCALLTYPE SetCompleted(const UInt64 *) noexcept override {
         return output->stop.stop_requested() ? E_ABORT : S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetStream(UInt32 index, ISequentialOutStream **stream, Int32 mode) noexcept override {
+#ifdef MYPIC_TEST
+        ++archiveVisited;
+#endif
         *stream = nullptr;
         current = index == target && mode == NAskMode::kExtract;
+        active = nullptr;
         if (output->stop.stop_requested())
             return E_ABORT;
-        // Solid archives may traverse earlier members. Discard their output.
-        if (current) {
+        // Skipped entries in a solid stream must not get an output buffer.
+        if (current)
             *stream = output.Get();
-            (*stream)->AddRef();
+        else if (neighbours && mode == NAskMode::kExtract) {
+            for (auto &item : *neighbours)
+                if (item.index == index) {
+                    active = &item;
+                    *stream = item.output.Get();
+                    break;
+                }
         }
+        if (*stream)
+            (*stream)->AddRef();
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE PrepareOperation(Int32) noexcept override { return S_OK; }
     HRESULT STDMETHODCALLTYPE SetOperationResult(Int32 result) noexcept override {
         if (current)
             ok = result == NOperationResult::kOK;
+        if (active)
+            active->ok = result == NOperationResult::kOK;
         return result == NOperationResult::kOK ? S_OK : E_FAIL;
     }
 };
@@ -215,8 +242,52 @@ struct Property : PROPVARIANT {
     }
     ~Property() { PropVariantClear(this); }
     bool yes() const { return vt == VT_BOOL && boolVal != VARIANT_FALSE; }
+    std::optional<UInt64> number() const {
+        if (vt == VT_UI4)
+            return ulVal;
+        if (vt == VT_UI8)
+            return uhVal.QuadPart;
+        return {};
+    }
 };
 }
+
+// Keep the original JPEG/PNG/etc. file bytes, not expanded bitmaps. All
+// access is under Archive::cacheMutex. Newest entries are at the back.
+struct ArchiveBatch {
+    struct Item {
+        UInt32 index;
+        std::shared_ptr<Bytes> data;
+    };
+    std::vector<Item> items;
+    size_t bytes = 0;
+    int direction = 1;
+    static constexpr size_t capacity = 64;
+    ArchiveBatch() { items.reserve(capacity); }
+    auto find(UInt32 index) {
+        return std::find_if(items.begin(), items.end(), [index](const Item &item) { return item.index == index; });
+    }
+    std::shared_ptr<Bytes> get(UInt32 index) {
+        auto it = find(index);
+        if (it == items.end())
+            return {};
+        std::rotate(it, it + 1, items.end());
+        return items.back().data;
+    }
+    void trim(size_t limit, size_t slots = capacity) {
+        while (items.size() > slots || bytes > limit) {
+            bytes -= items.front().data->size();
+            items.erase(items.begin());
+        }
+    }
+    void put(UInt32 index, const std::shared_ptr<Bytes> &data, size_t limit) {
+        if (data->size() > limit || find(index) != items.end())
+            return;
+        trim(limit - data->size(), capacity - 1);
+        items.push_back({index, data});
+        bytes += data->size();
+    }
+};
 
 struct Archive {
     Path path, singleImage;
@@ -229,11 +300,39 @@ struct Archive {
     std::mutex readerMutex, cacheMutex;
     UINT cachedIndex{};
     std::shared_ptr<Bytes> cached;
+    std::vector<UInt32> solidPages;
+    std::weak_ptr<ArchiveBatch> batch;
     ~Archive() {
         if (reader)
             reader->Close();
     }
 };
+
+std::shared_ptr<ArchiveBatch> retainArchiveBatch(const ImageFile &file, int direction) {
+    if (!file.archive || file.archive->solidPages.empty())
+        return {};
+    auto &a = *file.archive;
+    std::lock_guard guard(a.cacheMutex);
+    auto batch = a.batch.lock();
+    if (!batch) {
+        try {
+            batch = std::make_shared<ArchiveBatch>();
+            a.batch = batch;
+        } catch (const std::bad_alloc &) {
+            return {};
+        }
+    }
+    batch->direction = direction < 0 ? -1 : 1;
+    return batch;
+}
+
+#ifdef MYPIC_TEST
+size_t archiveBatchBytes(const ImageFile &file) {
+    std::lock_guard guard(file.archive->cacheMutex);
+    auto batch = file.archive->batch.lock();
+    return batch ? batch->bytes : 0;
+}
+#endif
 
 const Path &ImageFile::diskPath() const { return archive ? archive->path : path; }
 
@@ -271,7 +370,8 @@ static Path memberPath(const Archive &a, UInt32 index) {
     return path;
 }
 
-static ComPtr<Output> extractMember(Archive &a, UInt32 index, std::stop_token stop, bool unpackTar) {
+static ComPtr<Output> extractMember(Archive &a, UInt32 index, std::stop_token stop, bool unpackTar,
+                                    std::vector<Neighbour> *neighbours = nullptr) {
     if (stop.stop_requested())
         throw E_ABORT;
     a.input->stop = stop;
@@ -281,6 +381,7 @@ static ComPtr<Output> extractMember(Archive &a, UInt32 index, std::stop_token st
     ComPtr<Extract> job;
     job.Attach(new Extract);
     job->target = index;
+    job->neighbours = neighbours;
     job->output.Attach(new Output);
     auto &out = *job->output.Get();
     out.stop = stop;
@@ -300,7 +401,21 @@ static ComPtr<Output> extractMember(Archive &a, UInt32 index, std::stop_token st
             throw E_OUTOFMEMORY;
         out.bytes = std::make_shared<Bytes>(size_t(size.uhVal.QuadPart));
     }
-    requireOK(a.reader->Extract(&job->target, 1, 0, job.Get()));
+    // IInArchive::Extract requires ascending physical indices, even when the
+    // natural page order differs or the user is reading backwards.
+    std::array<UInt32, 2 * batchRadius + 1> indices{index};
+    UInt32 count = 1;
+    if (neighbours) {
+        if (neighbours->size() >= indices.size())
+            throw E_FAIL;
+        for (const auto &item : *neighbours)
+            indices[count++] = item.index;
+        std::sort(indices.begin(), indices.begin() + count);
+    }
+#ifdef MYPIC_TEST
+    ++archiveExtractCalls;
+#endif
+    requireOK(a.reader->Extract(indices.data(), count, 0, job.Get()));
     if (!job->ok || !out.written || (out.bytes && out.written != out.bytes->size()))
         throw E_FAIL;
     return job->output;
@@ -443,6 +558,21 @@ List archiveImages(const Path &path, std::stop_token stop, std::optional<UINT> d
         }
         return StrCmpLogicalW(x.path.c_str(), y.path.c_str()) < 0;
     });
+    // Only solid handlers benefit from a combined extraction. Other formats
+    // and handlers without solid metadata keep their single-member path.
+    auto ext = path.extension();
+    if (result.size() > 1 && !a->tar &&
+        (same(ext, L".7z") || same(ext, L".cb7") || same(ext, L".rar") || same(ext, L".cbr"))) {
+        PROPVARIANT solid{};
+        bool enabled = a->reader->GetArchiveProperty(kpidSolid, &solid) == S_OK &&
+                       solid.vt == VT_BOOL && solid.boolVal != VARIANT_FALSE;
+        PropVariantClear(&solid);
+        if (enabled) {
+            source->solidPages.reserve(result.size());
+            for (const auto &file : result)
+                source->solidPages.push_back(file.entry);
+        }
+    }
     return result;
 }
 
@@ -455,16 +585,109 @@ void trimArchiveData(const ImageFile &file, bool keepCurrent) {
         a.cached.reset();
 }
 
+static size_t batchBudget() {
+    MEMORYSTATUSEX memory{sizeof(memory)};
+    if (!GlobalMemoryStatusEx(&memory))
+        return 0;
+    auto available = std::min(memory.ullAvailPhys, memory.ullAvailPageFile);
+    return size_t(std::min<UInt64>(128ull << 20, available / 64));
+}
+
+// Select only nearby, visible images from the same physical solid block.
+// Count intervening data too, so a small page beyond a huge unrelated file
+// cannot turn an inexpensive prefetch into a long speculative read.
+static std::vector<Neighbour> nearbyPages(Archive &a, Archive &reader, ArchiveBatch &batch, UInt32 target,
+                                         int direction, size_t budget, std::stop_token stop) {
+    auto &pages = a.solidPages;
+    auto page = std::find(pages.begin(), pages.end(), target);
+    if (page == pages.end() || !budget)
+        return {};
+    reader.input->stop = stop;
+    auto arc = reader.reader.Get();
+    auto count = itemCount(arc);
+    auto block = Property(arc, target, kpidBlock).number();
+    size_t left = std::min(maxBatchBytes, budget / 2), extraRead = left;
+    UInt32 low = target, high = target;
+    for (int step : {1, -1}) {
+        auto &index = step > 0 ? high : low;
+        for (UINT n = 0; n < 2 * batchRadius; ++n) {
+            if (stop.stop_requested())
+                throw E_ABORT;
+            if (step > 0 ? index + 1 >= count : index == 0)
+                break;
+            auto next = step > 0 ? index + 1 : index - 1;
+            // RAR can signal a continuation of the preceding member instead
+            // of exposing the 7z block number. Never guess across a boundary.
+            if (block ? Property(arc, next, kpidBlock).number() != block
+                      : !Property(arc, std::max(index, next), kpidSolid).yes())
+                break;
+            if (Property(arc, next, kpidEncrypted).yes())
+                break;
+            // Earlier members must already be traversed to reach the target.
+            if (step > 0) {
+                auto size = Property(arc, next, kpidSize).number();
+                if (!size || *size > extraRead)
+                    break;
+                extraRead -= size_t(*size);
+            }
+            index = next;
+        }
+    }
+    // Give the current reading direction first choice of the byte budget.
+    std::vector<Neighbour> result;
+    for (int step : {direction, -direction}) {
+        auto it = page;
+        for (UINT n = 0; n < batchRadius; ++n) {
+            if (step > 0 ? it + 1 == pages.end() : it == pages.begin())
+                break;
+            it += step;
+            auto index = *it;
+            if (index < low || index > high)
+                continue;
+            if (stop.stop_requested())
+                throw E_ABORT;
+            {
+                std::lock_guard guard(a.cacheMutex);
+                if ((a.cached && a.cachedIndex == index) || batch.find(index) != batch.items.end())
+                    continue;
+            }
+            auto size = Property(arc, index, kpidSize).number();
+            if (!size || !*size || *size > left)
+                continue;
+            left -= size_t(*size);
+            auto &item = result.emplace_back();
+            item.index = index;
+            item.output.Attach(new Output);
+            item.output->stop = stop;
+            item.output->bytes = std::make_shared<Bytes>(size_t(*size));
+        }
+    }
+    return result;
+}
+
 std::shared_ptr<Bytes> archiveData(const ImageFile &file, std::stop_token stop, bool prefetch) {
     auto &a = *file.archive;
+    size_t budget = prefetch && !a.solidPages.empty() ? batchBudget() : 0;
     // Zooming the current file can use its bytes even while the SDK is
     // traversing a solid block on behalf of a speculative read.
     auto cached = [&]() -> std::shared_ptr<Bytes> {
         std::lock_guard guard(a.cacheMutex);
-        return a.cachedIndex == file.entry ? a.cached : nullptr;
+        if (a.cached && a.cachedIndex == file.entry)
+            return a.cached;
+        auto batch = a.batch.lock();
+        if (prefetch && batch)
+            batch->trim(budget);
+        auto bytes = batch ? batch->get(file.entry) : nullptr;
+        if (bytes && !prefetch) {
+            a.cachedIndex = file.entry;
+            a.cached = bytes;
+        }
+        return bytes;
     };
     if (stop.stop_requested())
         throw E_ABORT;
+    if (a.stamp && !a.solidPages.empty() && fileStamp(a.path) != a.stamp)
+        throw HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
     if (auto bytes = cached())
         return bytes;
     std::lock_guard guard(a.readerMutex);
@@ -488,13 +711,46 @@ std::shared_ptr<Bytes> archiveData(const ImageFile &file, std::stop_token stop, 
         a.unpacked = reader;
         a.cache->store(reader);
     }
-    auto bytes = extractMember(*reader, file.entry, stop, false)->bytes;
-    if (!prefetch) {
+    std::shared_ptr<ArchiveBatch> batch;
+    int direction = 1;
+    if (prefetch && !a.solidPages.empty()) {
+        std::lock_guard cacheGuard(a.cacheMutex);
+        batch = a.batch.lock();
+        if (batch)
+            direction = batch->direction;
+    }
+    std::shared_ptr<Bytes> bytes;
+    std::vector<Neighbour> neighbours;
+    if (batch) {
+        try {
+            neighbours = nearbyPages(a, *reader, *batch, file.entry, direction, budget, stop);
+            if (!neighbours.empty())
+                bytes = extractMember(*reader, file.entry, stop, false, &neighbours)->bytes;
+        } catch (HRESULT hr) {
+            if (hr == E_ABORT || stop.stop_requested())
+                throw E_ABORT;
+            // A damaged neighbour must not make the requested page unreadable.
+        } catch (const std::bad_alloc &) {
+            // Retry just the requested image after releasing extra buffers.
+        }
+    }
+    if (!bytes) {
+        neighbours.clear();
+        bytes = extractMember(*reader, file.entry, stop, false)->bytes;
+    }
+    if (batch || !prefetch) {
         std::lock_guard cacheGuard(a.cacheMutex);
         if (stop.stop_requested())
             throw E_ABORT;
-        a.cachedIndex = file.entry;
-        a.cached = bytes;
+        if (batch) {
+            for (auto &item : neighbours)
+                if (item.ok && item.output->written == item.output->bytes->size())
+                    batch->put(item.index, item.output->bytes, budget);
+            batch->put(file.entry, bytes, budget);
+        } else {
+            a.cachedIndex = file.entry;
+            a.cached = bytes;
+        }
     }
     return bytes;
 }

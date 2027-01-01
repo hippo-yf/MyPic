@@ -148,6 +148,13 @@ List archiveImages(const Path &, std::stop_token, std::optional<UINT> depth = {}
                    std::shared_ptr<PackedTarCache> cache = {});
 std::shared_ptr<Bytes> archiveData(const ImageFile &, std::stop_token, bool prefetch);
 void trimArchiveData(const ImageFile &, bool keepCurrent);
+struct ArchiveBatch;
+std::shared_ptr<ArchiveBatch> retainArchiveBatch(const ImageFile &, int direction);
+#ifdef MYPIC_TEST
+inline std::atomic_uint archiveExtractCalls{}, archiveVisited{};
+inline std::atomic_uint64_t archiveReadBytes{};
+size_t archiveBatchBytes(const ImageFile &);
+#endif
 Picture decode(const ImageFile &, std::stop_token, Region = {}, SIZE = {}, bool prefetch = false,
                const Image *reference = nullptr, RawMode mode = RawMode::Preview, const FileStamp *stamp = nullptr);
 List browse(const Path &, std::stop_token, UINT depth = 0, bool archives = false);

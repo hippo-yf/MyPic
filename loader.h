@@ -22,6 +22,9 @@ class Loader {
     std::condition_variable_any ready;
     std::stop_source cancel;
     Entry pending, output, displayed, previous, ahead;
+    // A folder can contain many comics. Only retain the active read-ahead
+    // batch, even if image entries for older archives are still in the list.
+    std::shared_ptr<ArchiveBatch> archiveBatch;
     std::shared_ptr<AnimationStream> stream;
     UINT frameIndex = 0;
     Bytes framePixels;
@@ -173,6 +176,7 @@ class Loader {
         if (speculative)
             cancelPending();
         displayed.image.reset();
+        archiveBatch.reset();
         previous = ahead = {};
     }
     void clear(bool resetDisplay = false) {
@@ -242,8 +246,9 @@ class Loader {
         enqueue(path, bounds, mode, {}, false, false);
         return true;
     }
-    void prefetch(const ImageFile &path, SIZE bounds, RawMode mode) {
+    void prefetch(const ImageFile &path, SIZE bounds, RawMode mode, int direction) {
         std::lock_guard guard(mutex);
+        archiveBatch = retainArchiveBatch(path, direction);
         if (previous.image && !previous.fits(bounds))
             previous = {};
         if (ahead.image && ahead.matches(path, bounds, mode))
