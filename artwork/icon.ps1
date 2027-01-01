@@ -25,8 +25,9 @@ function New-IconFrame([int]$size) {
     $dc.Close()
     $bmp=[Windows.Media.Imaging.RenderTargetBitmap]::new($size,$size,96,96,[Windows.Media.PixelFormats]::Pbgra32)
     $bmp.Render($visual)
-    # Classic ICO DIBs with straight alpha and an AND mask for shell readers.
-    if ($size -lt 256) {
+    # Keep small shell icons as DIBs with an AND mask. Pack larger entries
+    # losslessly as PNG, including all original DPI variants.
+    if ($size -lt 64) {
         $bgra=[Windows.Media.Imaging.FormatConvertedBitmap]::new($bmp,[Windows.Media.PixelFormats]::Bgra32,$null,0)
         $stride=4*$size
         $pixels=[byte[]]::new($stride*$size)

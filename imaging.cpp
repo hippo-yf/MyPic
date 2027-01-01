@@ -9,7 +9,22 @@
 #include <webp/demux.h>
 #include <wincodec.h>
 
-static constexpr size_t budget = 512ull << 20;
+// Keep normal loads independent of transient memory pressure. Only a large
+// foreground allocation needs to ask Windows how much headroom is left.
+static constexpr size_t normalBudget = 512ull << 20;
+static bool fitsImageMemory(uint64_t bytes) {
+    if (bytes <= previewBudget)
+        return true;
+    MEMORYSTATUSEX memory{sizeof(memory)};
+    if (!GlobalMemoryStatusEx(&memory))
+        return bytes <= normalBudget;
+    return bytes <= std::min({memory.ullAvailPhys, memory.ullAvailPageFile, memory.ullAvailVirtual}) / 2;
+}
+static size_t stillInputLimit(bool prefetch) {
+    // WIC's InitializeFromMemory takes a DWORD. Read-only mappings do not
+    // need an allocation the size of the source file.
+    return prefetch ? normalBudget : UINT_MAX;
+}
 std::optional<FileStamp> fileStamp(const Path &path) {
     HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -25,10 +40,23 @@ std::optional<FileStamp> fileStamp(const Path &path) {
                      join(info.nFileSizeHigh, info.nFileSizeLow),
                      join(info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime)};
 }
-size_t checkedSize(UINT w, UINT h) {
-    if (!w || !h || w > 65535 || h > 65535 || size_t(w) * h > budget / 4)
+static size_t pixelBytes(UINT w, UINT h) {
+    // WIC pixel buffers and bitmap locks have 32-bit byte counts.
+    if (!w || !h || w > 65535 || h > 65535 || uint64_t(w) * h > UINT_MAX / 4)
         throw E_OUTOFMEMORY;
     return size_t(w) * h * 4;
+}
+size_t checkedSize(UINT w, UINT h) {
+    auto size = pixelBytes(w, h);
+    if (!fitsImageMemory(size))
+        throw E_OUTOFMEMORY;
+    return size;
+}
+static size_t animationSize(UINT w, UINT h) {
+    auto size = pixelBytes(w, h);
+    if (size > normalBudget)
+        throw E_OUTOFMEMORY;
+    return size;
 }
 // Use the system file cache directly for local compressed data. Removable
 // media and network paths keep buffered reads so read errors remain recoverable.
@@ -38,14 +66,7 @@ class InputFile {
     const Bytes *memory = nullptr;
     size_t length = 0;
 
-  public:
-    InputFile(const Path &path, const Bytes *source, size_t maxBytes = budget) : memory(source) {
-        if (memory) {
-            length = memory->size();
-            if (length > maxBytes)
-                throw E_OUTOFMEMORY;
-            return;
-        }
+    void mapLocal(const Path &path, size_t maxBytes) {
         auto root = path.root_path().wstring();
         if (!root.empty() && GetDriveTypeW(root.c_str()) == DRIVE_FIXED) {
             HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
@@ -63,15 +84,43 @@ class InputFile {
                 CloseHandle(file);
             }
         }
-        if (view)
+    }
+
+  public:
+    enum class Access { Read, MapOnly };
+    InputFile(const Path &path, const Bytes *source, size_t maxBytes = normalBudget, Access access = Access::Read)
+        : memory(source) {
+        if (memory) {
+            length = memory->size();
+            if (length > maxBytes)
+                throw E_OUTOFMEMORY;
+            return;
+        }
+        mapLocal(path, maxBytes);
+        if (view || access == Access::MapOnly)
             return;
         std::ifstream in(path, std::ios::binary | std::ios::ate);
         auto n = in.tellg();
         if (n > std::streamoff(maxBytes))
             throw E_OUTOFMEMORY;
-        if (n <= 0 || n > std::streamoff(budget))
+        if (n <= 0)
             throw E_FAIL;
         length = static_cast<size_t>(n);
+        if (length > normalBudget) {
+            if (!fitsImageMemory(length))
+                throw E_OUTOFMEMORY;
+            // Buffered reads (e.g. network shares) must not allocate a huge
+            // animated WebP before the decoder sees its animation flag.
+            if (same(path.extension(), L".webp")) {
+                BYTE header[30];
+                in.seekg(0);
+                if (!in.read(reinterpret_cast<char *>(header), sizeof(header)))
+                    throw E_FAIL;
+                WebPBitstreamFeatures features{};
+                if (WebPGetFeatures(header, sizeof(header), &features) == VP8_STATUS_OK && features.has_animation)
+                    throw E_OUTOFMEMORY;
+            }
+        }
         buffer.resize(length);
         in.seekg(0);
         if (!in.read(reinterpret_cast<char *>(buffer.data()), n))
@@ -83,7 +132,11 @@ class InputFile {
         if (view)
             UnmapViewOfFile(view);
     }
-    const BYTE *data() const { return memory ? memory->data() : view ? view : buffer.data(); }
+    const BYTE *data() const {
+        if (memory)
+            return memory->data();
+        return buffer.empty() ? view : buffer.data();
+    }
     size_t size() const { return length; }
 };
 static UINT meta(IWICMetadataQueryReader *reader, LPCWSTR key, UINT fallback = 0) {
@@ -111,17 +164,19 @@ Region selectArea(UINT w, UINT h, Region region, SIZE bounds) {
     }
     return previewRegion(w, h, bounds);
 }
-Region previewRegion(UINT w, UINT h, SIZE bounds, bool scalable) {
+Region previewRegion(UINT w, UINT h, SIZE bounds, bool scalable, UINT displayLimit) {
     Region area{0, 0, w, h, 1};
     // Bounds are physical pixels, already adjusted for EXIF and viewer chrome.
     if (bounds.cx > 0 && bounds.cy > 0) {
-        double fit = std::min({double(bounds.cx) / w, double(bounds.cy) / h, 8192. / std::max(w, h),
-                               std::sqrt(double(previewBudget / 4) / w / h)});
+        double fit = std::min({double(bounds.cx) / w, double(bounds.cy) / h,
+                               double(displayLimit ? displayLimit : 8192u) / std::max(w, h)});
+        if (!displayLimit)
+            fit = std::min(fit, std::sqrt(double(previewBudget / 4) / w / h));
         if (!scalable)
             fit = std::min(1., fit);
         UINT width = std::max(1L, std::lround(w * fit));
         UINT height = std::max(1L, std::lround(h * fit));
-        if (uint64_t(width) * height > previewBudget / 4) {
+        if (!displayLimit && uint64_t(width) * height > previewBudget / 4) {
             if (width > height)
                 width = UINT(previewBudget / 4 / height);
             else
@@ -171,23 +226,29 @@ static void clearPixels(BYTE *dest, size_t count, WICColor color) {
         memcpy(dest + i * 4, &color, 4);
 }
 
-// The first frame can cover a subrectangle of a transparent animation canvas.
-// Scale that rectangle before compositing, without allocating a full-size canvas.
+// A GIF can consist of a tiny image offset inside a huge logical screen.
+// Intersect with the requested view before scaling, both for animation covers
+// and for full-resolution crops of single-frame GIFs.
 template<class Decode>
-static void animationCover(Image &img, SIZE bounds, UINT x, UINT y, UINT w, UINT h, Decode decodeFrame,
-                           WICColor background = 0) {
-    auto area = previewRegion(img.width, img.height, bounds);
+static void firstFrame(Image &img, Region area, UINT x, UINT y, UINT w, UINT h, Decode decodeFrame,
+                       WICColor background = 0) {
     auto edge = [](UINT pos, UINT size, UINT scaled) {
         return UINT((uint64_t(pos) * scaled + size / 2) / size);
     };
-    UINT left = edge(x, img.width, area.cols()), right = edge(x + w, img.width, area.cols());
-    UINT top = edge(y, img.height, area.rows()), bottom = edge(y + h, img.height, area.rows());
+    UINT x0 = std::clamp(x, area.x, area.x + area.w), x1 = std::clamp(x + w, area.x, area.x + area.w);
+    UINT y0 = std::clamp(y, area.y, area.y + area.h), y1 = std::clamp(y + h, area.y, area.y + area.h);
+    UINT left = edge(x0 - area.x, area.w, area.cols()), right = edge(x1 - area.x, area.w, area.cols());
+    UINT top = edge(y0 - area.y, area.h, area.rows()), bottom = edge(y1 - area.y, area.h, area.rows());
     auto &canvas = img.frames.emplace_back().pixels;
     canvas.resize(checkedSize(area.cols(), area.rows()));
     if (background && (left || top || right != area.cols() || bottom != area.rows()))
         clearPixels(canvas.data(), canvas.size() / 4, background);
     if (left < right && top < bottom) {
-        Region frame{0, 0, w, h, 1, right - left, bottom - top};
+        Region frame{x0 - x, y0 - y, x1 - x0, y1 - y0};
+        if (frame.w != right - left || frame.h != bottom - top) {
+            frame.previewW = right - left;
+            frame.previewH = bottom - top;
+        }
         if (frame.cols() == area.cols() && frame.rows() == area.rows()) {
             decodeFrame(frame, canvas);
         } else {
@@ -201,7 +262,6 @@ static void animationCover(Image &img, SIZE bounds, UINT x, UINT y, UINT w, UINT
     img.area = area;
     img.width = area.cols();
     img.height = area.rows();
-    img.animationPreview = true;
     img.hasTransparency = hasTransparency(canvas);
 }
 
@@ -228,9 +288,114 @@ static void webpPixels(const BYTE *data, size_t size, Region r, Bytes &pixels) {
         throw E_FAIL;
 }
 
-static Picture webp(const Path &path, const Bytes *source, std::stop_token cancel, Region region,
+using WebPDecoder = std::unique_ptr<WebPAnimDecoder, decltype(&WebPAnimDecoderDelete)>;
+
+static WebPDecoder animationDecoder(const WebPData &data) {
+    WebPAnimDecoderOptions options{};
+    if (!WebPAnimDecoderOptionsInit(&options))
+        throw E_FAIL;
+    options.color_mode = MODE_bgrA;
+    options.use_threads = 1;
+    WebPDecoder decoder(WebPAnimDecoderNew(&data, &options), WebPAnimDecoderDelete);
+    if (!decoder)
+        throw E_FAIL;
+    return decoder;
+}
+
+static bool streamAnimation(UINT count, size_t frameSize) {
+    constexpr size_t eagerBudget = 128ull << 20;
+    // Allow for frame zero, the current frame, one lookahead and up to
+    // two extra canvases for compositing and restoring previous pixels.
+    constexpr size_t workingFrames = 5;
+    if (count <= normalBudget / frameSize && (count <= workingFrames || count <= eagerBudget / frameSize))
+        return false;
+    if (frameSize > normalBudget / workingFrames)
+        throw E_OUTOFMEMORY;
+    return true;
+}
+
+struct WebPStream final : AnimationStream {
+    // The encoded fragments point into the original mapping or archive member.
+    std::shared_ptr<Bytes> member;
+    std::unique_ptr<InputFile> input;
+    Region canvas;
+    std::vector<WebPData> fragments;
+    WebPDecoder decoder{nullptr, WebPAnimDecoderDelete};
+    UINT next = 0;
+    Bytes decodeFrame(UINT index, std::stop_token cancel, Bytes buffer) override;
+};
+
+// Decode the first frame on the load worker, then use the detail worker
+// exclusively. Neither a file read nor a replay runs on the window thread.
+Bytes WebPStream::decodeFrame(UINT index, std::stop_token cancel, Bytes buffer) {
+    if (cancel.stop_requested())
+        throw E_ABORT;
+    auto area = canvas;
+    auto size = animationSize(area.w, area.h);
+    buffer.resize(size);
+    if (!decoder) {
+        const auto &fragment = fragments.at(index);
+        webpPixels(fragment.bytes, fragment.size, area, buffer);
+        return buffer;
+    }
+    // Partial or blended frames depend on earlier disposal operations.
+    // Let libwebp compose them, retaining its two canvases across requests.
+    if (index < next) {
+        WebPAnimDecoderReset(decoder.get());
+        next = 0;
+    }
+    BYTE *pixels = nullptr;
+    while (next <= index) {
+        if (cancel.stop_requested())
+            throw E_ABORT;
+        int time = 0;
+        if (!WebPAnimDecoderGetNext(decoder.get(), &pixels, &time))
+            throw E_FAIL;
+        ++next;
+    }
+    memcpy(buffer.data(), pixels, size);
+    return buffer;
+}
+
+static void streamWebP(Image &img, std::unique_ptr<InputFile> input, const std::shared_ptr<Bytes> &member,
+                       WebPDemuxer *demux, UINT count, std::stop_token cancel) {
+    auto source = std::make_shared<WebPStream>();
+    auto &stream = *source;
+    stream.member = member;
+    stream.input = std::move(input);
+    stream.canvas = {0, 0, img.width, img.height};
+    img.frames.resize(count);
+    stream.fragments.reserve(count);
+    WebPIterator it{};
+    if (!WebPDemuxGetFrame(demux, 1, &it))
+        throw E_FAIL;
+    std::unique_ptr<WebPIterator, decltype(&WebPDemuxReleaseIterator)> release(&it, WebPDemuxReleaseIterator);
+    bool independent = true;
+    for (UINT i = 0; i < count; ++i) {
+        if (cancel.stop_requested())
+            throw E_ABORT;
+        if ((i && !WebPDemuxNextFrame(&it)) || !it.complete)
+            throw E_FAIL;
+        img.frames[i].delay = UINT(std::max(10, it.duration));
+        bool full = !it.x_offset && !it.y_offset && it.width == int(img.width) && it.height == int(img.height);
+        if (!full || (it.has_alpha && it.blend_method != WEBP_MUX_NO_BLEND))
+            independent = false;
+        if (independent)
+            stream.fragments.push_back(it.fragment);
+        img.hasTransparency |= it.has_alpha || !full;
+    }
+    if (!independent) {
+        stream.fragments.clear();
+        stream.decoder = animationDecoder({stream.input->data(), stream.input->size()});
+    }
+    img.frames[0].pixels = stream.decodeFrame(0, cancel, {});
+    img.stream = std::move(source);
+}
+
+static Picture webp(const Path &path, const std::shared_ptr<Bytes> &source, std::stop_token cancel, Region region,
                     SIZE bounds, bool prefetch) {
-    InputFile bytes(path, source);
+    auto input = std::make_unique<InputFile>(path, source.get(), stillInputLimit(prefetch));
+    auto &bytes = *input;
     WebPBitstreamFeatures info{};
     if (WebPGetFeatures(bytes.data(), bytes.size(), &info) != VP8_STATUS_OK)
         throw E_FAIL;
@@ -247,15 +412,16 @@ static Picture webp(const Path &path, const Bytes *source, std::stop_token cance
         img->frames.push_back({std::move(pixels)});
         return img;
     }
+    if (bytes.size() > normalBudget)
+        throw E_OUTOFMEMORY;
     WebPData data{bytes.data(), bytes.size()};
-    // Check dimensions and total decoded size before WebPAnimDecoderNew allocates
-    // its pair of compositing canvases.
-    size_t size = checkedSize(img->width = info.width, img->height = info.height);
+    // Validate the canvas before allocating even a single full frame.
+    size_t size = animationSize(img->width = info.width, img->height = info.height);
     std::unique_ptr<WebPDemuxer, decltype(&WebPDemuxDelete)> demux(WebPDemux(&data), WebPDemuxDelete);
     if (!demux)
         throw E_FAIL;
     auto count = WebPDemuxGetI(demux.get(), WEBP_FF_FRAME_COUNT);
-    if (!count || count > 10000 || count > budget / size)
+    if (!count || count > 10000)
         throw E_OUTOFMEMORY;
     if (prefetch && count > previewBudget / size) {
         WebPIterator it{};
@@ -265,28 +431,29 @@ static Picture webp(const Path &path, const Bytes *source, std::stop_token cance
         if (it.x_offset < 0 || it.y_offset < 0 || it.width <= 0 || it.height <= 0 ||
             it.width > info.width - it.x_offset || it.height > info.height - it.y_offset)
             throw E_FAIL;
-        animationCover(*img, bounds, it.x_offset, it.y_offset, it.width, it.height, [&](Region r, Bytes &pixels) {
+        img->animationPreview = true;
+        auto area = previewRegion(img->width, img->height, bounds);
+        firstFrame(*img, area, it.x_offset, it.y_offset, it.width, it.height, [&](Region r, Bytes &pixels) {
             webpPixels(it.fragment.bytes, it.fragment.size, r, pixels);
         });
         return img;
     }
+    // Large movies keep a bounded working set instead of allocating every
+    // expanded frame. Leave room for the compositor and the next decode.
+    if (streamAnimation(count, size)) {
+        streamWebP(*img, std::move(input), source, demux.get(), count, cancel);
+        return img;
+    }
     demux.reset();
     img->frames.reserve(count);
-    WebPAnimDecoderOptions options{};
-    WebPAnimDecoderOptionsInit(&options);
-    options.color_mode = MODE_bgrA;
-    options.use_threads = 1;
-    std::unique_ptr<WebPAnimDecoder, decltype(&WebPAnimDecoderDelete)> decoder(
-        WebPAnimDecoderNew(&data, &options), WebPAnimDecoderDelete);
-    if (!decoder)
-        throw E_FAIL;
+    auto decoder = animationDecoder(data);
     int last = 0;
     while (WebPAnimDecoderHasMoreFrames(decoder.get())) {
         if (cancel.stop_requested())
             throw E_ABORT;
         BYTE *p = nullptr;
         int time = 0;
-        if (img->size() + size > budget || img->frames.size() >= 10000)
+        if (img->size() + size > normalBudget || img->frames.size() >= 10000)
             throw E_OUTOFMEMORY;
         if (!WebPAnimDecoderGetNext(decoder.get(), &p, &time))
             throw E_FAIL;
@@ -358,8 +525,7 @@ static void photoInfo(Image &img, IWICMetadataQueryReader *tags, bool jpeg) {
         out.push_back(lens);
 }
 
-static bool jpegPixels(const Path &path, const Bytes *source, UINT w, UINT h, Region area, Bytes &pixels, std::stop_token cancel) {
-    InputFile bytes(path, source);
+static bool jpegPixels(const InputFile &bytes, UINT w, UINT h, Region area, Bytes &pixels, std::stop_token cancel) {
     if (cancel.stop_requested())
         throw E_ABORT;
     std::unique_ptr<void, decltype(&tj3Destroy)> tj(tj3Init(TJINIT_DECOMPRESS), tj3Destroy);
@@ -375,7 +541,8 @@ static bool jpegPixels(const Path &path, const Bytes *source, UINT w, UINT h, Re
     return !tj3Decompress8(tj.get(), bytes.data(), bytes.size(), pixels.data(), 0, TJPF_BGRA);
 }
 
-static void wicPixels(IWICImagingFactory *factory, IWICBitmapSource *frame, Region area, Bytes &pixels) {
+static void wicPixels(IWICImagingFactory *factory, IWICBitmapSource *frame, Region area, Bytes &pixels,
+                      bool jpeg = false) {
     ComPtr<IWICBitmapSource> source = frame;
     UINT w, h;
     check(frame->GetSize(&w, &h));
@@ -386,12 +553,28 @@ static void wicPixels(IWICImagingFactory *factory, IWICBitmapSource *frame, Regi
         check(clip->Initialize(frame, &box));
         source = clip;
     }
-    if (area.step > 1 || area.previewW) {
+    auto scale = [&](UINT width, UINT height, WICBitmapInterpolationMode filter) {
         ComPtr<IWICBitmapScaler> scaler;
         check(factory->CreateBitmapScaler(&scaler));
-        check(scaler->Initialize(source.Get(), area.cols(), area.rows(), WICBitmapInterpolationModeFant));
+        check(scaler->Initialize(source.Get(), width, height, filter));
         source = scaler;
+    };
+    auto filter = WICBitmapInterpolationModeFant;
+    if (jpeg && area.previewW && area.step >= 4 && area.w == w && area.h == h) {
+        WICPixelFormatGUID format{};
+        if (SUCCEEDED(frame->GetPixelFormat(&format)) && format == GUID_WICPixelFormat32bppCMYK) {
+            // Avoid the cost of converting a larger intermediate CMYK image.
+            filter = WICBitmapInterpolationModeCubic;
+        } else {
+            // WIC may shrink JPEGs to 1/4 or 1/8 before the final filter.
+            // Keep one more level of detail for non-integral reductions,
+            // chaining scalers without materializing an intermediate bitmap.
+            UINT step = area.step / 2;
+            scale((w + step - 1) / step, (h + step - 1) / step, filter);
+        }
     }
+    if (area.step > 1 || area.previewW)
+        scale(area.cols(), area.rows(), filter);
     ComPtr<IWICFormatConverter> conv;
     check(factory->CreateFormatConverter(&conv));
     check(conv->Initialize(source.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0,
@@ -490,8 +673,8 @@ static UINT rawOrientation(const InputFile &file) {
 }
 
 static Picture embeddedJpeg(const Path &path, const Bytes *source, std::stop_token cancel, Region region,
-                            SIZE bounds, UINT orientation, const Image *reference = nullptr) {
-    InputFile file(path, source);
+                            SIZE bounds, UINT orientation, bool prefetch, const Image *reference = nullptr) {
+    InputFile file(path, source, stillInputLimit(prefetch));
     size_t best = reference ? reference->jpegOffset : findEmbeddedJpeg(file, cancel);
     if (best >= file.size() || file.size() - best < 3 || file.data()[best] != 0xff || file.data()[best + 1] != 0xd8)
         throw E_FAIL;
@@ -534,136 +717,373 @@ static Picture embeddedJpeg(const Path &path, const Bytes *source, std::stop_tok
     return img;
 }
 
-static Picture decodeImage(const Path &path, Bytes *source, std::stop_token cancel, Region region, SIZE bounds,
-                           bool prefetch, bool raw, UINT &rawOrientation) {
-    if (same(path.extension(), L".webp"))
-        return webp(path, source, cancel, region, bounds, prefetch);
-    ComPtr<IWICImagingFactory> factory;
-    check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)));
-    ComPtr<IWICBitmapDecoder> decoder;
-    if (source) {
+struct GifPart {
+    Region area;
+    UINT disposal = 0, delay = 0, restart = 0;
+    WICColor clearColor = 0;
+    bool transparent = false, full = false;
+
+    bool replacesCanvas() const { return full && !transparent; }
+    bool resetsBase() const { return replacesCanvas() && disposal != 3; }
+
+    void clear(Bytes &canvas, UINT width) const {
+        for (UINT row = 0; row < area.h; ++row)
+            clearPixels(canvas.data() + ((area.y + row) * width + area.x) * 4, area.w, clearColor);
+    }
+
+    void draw(IWICImagingFactory *factory, IWICBitmapFrameDecode *frame, UINT width,
+              Bytes &canvas, Bytes &patch, bool first) const {
+        Region region{0, 0, area.w, area.h};
+        if (replacesCanvas() || (first && full)) {
+            wicPixels(factory, frame, region, canvas);
+            return;
+        }
+        patch.resize(animationSize(area.w, area.h));
+        wicPixels(factory, frame, region, patch);
+        for (UINT row = 0; row < area.h; ++row) {
+            BYTE *dest = canvas.data() + ((area.y + row) * width + area.x) * 4;
+            const BYTE *line = patch.data() + row * area.w * 4;
+            if (!transparent) {
+                memcpy(dest, line, area.w * 4);
+                continue;
+            }
+            for (UINT k = 0; k < area.w * 4; k += 4)
+                if (line[k + 3])
+                    memcpy(dest + k, line + k, 4);
+        }
+    }
+};
+
+static GifPart gifPart(IWICBitmapFrameDecode *frame, const Image &img, WICColor background) {
+    ComPtr<IWICMetadataQueryReader> tags;
+    frame->GetMetadataQueryReader(&tags);
+    GifPart part;
+    auto &r = part.area;
+    check(frame->GetSize(&r.w, &r.h));
+    r.x = meta(tags.Get(), L"/imgdesc/Left");
+    r.y = meta(tags.Get(), L"/imgdesc/Top");
+    if (!r.w || !r.h || r.x > img.width || r.w > img.width - r.x ||
+        r.y > img.height || r.h > img.height - r.y)
+        throw E_FAIL;
+    part.full = r.w == img.width && r.h == img.height;
+    part.transparent = meta(tags.Get(), L"/grctlext/TransparencyFlag") != 0;
+    part.clearColor = part.transparent ? 0 : background;
+    part.disposal = meta(tags.Get(), L"/grctlext/Disposal");
+    UINT delay = meta(tags.Get(), L"/grctlext/Delay", 10) * 10;
+    part.delay = delay < 20 ? 100 : delay;
+    return part;
+}
+
+struct GifStream final : AnimationStream {
+    // Keep the compressed data backing the indexed blocks alive.
+    std::shared_ptr<Bytes> member;
+    std::unique_ptr<InputFile> input;
+    struct Part : GifPart {
+        std::span<const BYTE> control, image;
+    };
+    std::vector<Part> parts;
+    UINT width = 0, height = 0, next = 0;
+    size_t headerSize = 0;
+    Bytes canvas, patch, encoded;
+
+    // WIC keeps each decoded indexed bitmap until its decoder is released.
+    // Locate the compressed blocks once, then give WIC just one image at a
+    // time, with its original palette, transparency and interlacing flags.
+    void indexBlocks(const InputFile &file, std::stop_token cancel) {
+        std::span<const BYTE> data(file.data(), file.size());
+        auto take = [&](size_t count) {
+            if (count > data.size())
+                throw E_FAIL;
+            auto bytes = data.first(count);
+            data = data.subspan(count);
+            return bytes;
+        };
+        auto palette = [&](BYTE flags) {
+            if (flags & 0x80)
+                take(6u << (flags & 7));
+        };
+        auto subBlocks = [&] {
+            while (BYTE count = take(1)[0]) {
+                if (cancel.stop_requested())
+                    throw E_ABORT;
+                take(count);
+            }
+        };
+        palette(take(13)[10]); // GIF header, logical screen and global palette
+        headerSize = file.size() - data.size();
+        encoded.assign(file.data(), file.data() + headerSize);
+        for (auto &part : parts) {
+            for (;;) {
+                if (cancel.stop_requested())
+                    throw E_ABORT;
+                auto block = data;
+                BYTE marker = take(1)[0];
+                if (!marker)
+                    continue;
+                if (marker == 0x21) {
+                    BYTE label = take(1)[0];
+                    subBlocks();
+                    if (label == 0xf9)
+                        part.control = block.first(block.size() - data.size());
+                    continue;
+                }
+                if (marker != 0x2c)
+                    throw E_FAIL;
+                palette(take(9)[8]); // image descriptor and optional local palette
+                take(1); // LZW minimum code size
+                subBlocks();
+                part.image = block.first(block.size() - data.size());
+                break;
+            }
+        }
+    }
+
+    void draw(UINT index, Bytes &pixels) {
+        const auto &part = parts[index];
+        encoded.resize(headerSize);
+        encoded.reserve(headerSize + part.control.size() + part.image.size() + 1);
+        if (!part.control.empty())
+            encoded.insert(encoded.end(), part.control.begin(), part.control.end());
+        encoded.insert(encoded.end(), part.image.begin(), part.image.end());
+        encoded.push_back(0x3b);
+        // All COM objects are created and released on the decoding thread.
+        ComPtr<IWICImagingFactory> factory;
+        check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)));
         ComPtr<IWICStream> stream;
         check(factory->CreateStream(&stream));
-        check(stream->InitializeFromMemory(source->data(), DWORD(source->size())));
+        check(stream->InitializeFromMemory(encoded.data(), DWORD(encoded.size())));
+        ComPtr<IWICBitmapDecoder> decoder;
         check(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder));
-    } else {
+        ComPtr<IWICBitmapFrameDecode> frame;
+        check(decoder->GetFrame(0, &frame));
+        part.draw(factory.Get(), frame.Get(), width, pixels, patch, index == 0);
+    }
+
+    Bytes decodeFrame(UINT index, std::stop_token cancel, Bytes buffer) override {
+        if (cancel.stop_requested())
+            throw E_ABORT;
+        auto size = animationSize(width, height);
+        const auto &target = parts.at(index);
+        buffer.resize(size);
+        // Full opaque frames have no input dependencies. Avoid even the
+        // compositing canvas if the next frame does not need this one.
+        if (target.replacesCanvas() &&
+            (target.disposal == 3 || index + 1 == parts.size() || parts[index + 1].restart == index + 1)) {
+            draw(index, buffer);
+            return buffer;
+        }
+
+        // canvas holds the state just before 'next'. On a backwards seek,
+        // rebuild from a full replacement or a complete background clear.
+        UINT start = next > index || next < target.restart ? target.restart : next;
+        next = 0; // Do not use a partially drawn canvas after a decode failure.
+        canvas.resize(size);
+        if (start == target.restart && !parts[start].resetsBase())
+            clearPixels(canvas.data(), size / 4, start ? parts[start - 1].clearColor : parts[0].clearColor);
+        for (UINT i = start; i <= index; ++i) {
+            if (cancel.stop_requested()) {
+                next = i;
+                throw E_ABORT;
+            }
+            const auto &part = parts[i];
+            if (part.disposal == 3) {
+                // Restore-previous never changes the next frame's base.
+                if (i == index) {
+                    memcpy(buffer.data(), canvas.data(), size);
+                    draw(i, buffer);
+                }
+            } else {
+                // A patch cleared to the background leaves no visible pixels
+                // in subsequent frames, so skip decoding it during replay.
+                if (i == index || part.disposal != 2)
+                    draw(i, canvas);
+                if (i == index)
+                    memcpy(buffer.data(), canvas.data(), size);
+                if (part.disposal == 2)
+                    part.clear(canvas, width);
+            }
+        }
+        next = index + 1;
+        return buffer;
+    }
+};
+
+static Picture gifImage(IWICImagingFactory *factory, IWICBitmapDecoder *decoder,
+                        const Path &path, std::unique_ptr<InputFile> &input, const std::shared_ptr<Bytes> &member,
+                        std::stop_token cancel, Region region, SIZE bounds, bool prefetch) {
+    ComPtr<IWICMetadataQueryReader> header;
+    check(decoder->GetMetadataQueryReader(&header));
+    auto img = std::make_shared<Image>();
+    img->width = meta(header.Get(), L"/logscrdesc/Width");
+    img->height = meta(header.Get(), L"/logscrdesc/Height");
+    auto background = gifBackground(factory, decoder, header.Get());
+    UINT count = 0;
+    check(decoder->GetFrameCount(&count));
+    if (!count || count > 10000)
+        throw E_OUTOFMEMORY;
+    // Single-frame GIFs use a fitted preview and zoom tiles like other stills.
+    // Their entire logical screen need never fit in a pixel buffer.
+    auto size = count == 1 ? 0 : animationSize(img->width, img->height);
+    bool cover = count == 1 || (prefetch && uint64_t(size) * count > previewBudget);
+    std::shared_ptr<GifStream> stream;
+    if (!cover && streamAnimation(count, size)) {
+        stream = std::make_shared<GifStream>();
+        stream->width = img->width;
+        stream->height = img->height;
+        stream->parts.reserve(count);
+    }
+    if (!cover)
+        img->frames.reserve(count);
+    const Bytes *base = nullptr;
+    GifPart pendingClear;
+    Bytes patch;
+    UINT restart = 0;
+    for (UINT i = 0; i < count; ++i) {
+        if (cancel.stop_requested())
+            throw E_ABORT;
+        ComPtr<IWICBitmapFrameDecode> frame;
+        check(decoder->GetFrame(i, &frame));
+        auto part = gifPart(frame.Get(), *img, background);
+        if (cover) {
+            const auto &r = part.area;
+            img->animationPreview = count > 1;
+            auto area = selectArea(img->width, img->height, count == 1 ? region : Region{}, bounds);
+            firstFrame(*img, area, r.x, r.y, r.w, r.h, [&](Region crop, Bytes &pixels) {
+                wicPixels(factory, frame.Get(), crop, pixels);
+            }, part.clearColor);
+            return img;
+        }
+        auto &out = img->frames.emplace_back();
+        out.delay = part.delay;
+        if (stream) {
+            if (part.resetsBase())
+                restart = i;
+            part.restart = restart;
+            if (part.full && part.disposal == 2)
+                restart = i + 1;
+            stream->parts.push_back({part});
+            img->hasTransparency |= part.transparent || (!part.full && !background);
+            continue;
+        }
+
+        // For small GIFs the already retained frames supply the base canvas.
+        // Delay clearing until composition, avoiding a copy on full replacement.
+        if (!i && part.clearColor) {
+            pendingClear.area = {0, 0, img->width, img->height};
+            pendingClear.clearColor = part.clearColor;
+        }
+        if (base && !part.replacesCanvas())
+            out.pixels = *base;
+        else
+            out.pixels.resize(size);
+        if (!part.replacesCanvas() && (i || !part.full))
+            pendingClear.clear(out.pixels, img->width);
+        part.draw(factory, frame.Get(), img->width, out.pixels, patch, i == 0);
+        if (!part.replacesCanvas() && !img->hasTransparency)
+            img->hasTransparency = hasTransparency(out.pixels);
+        if (part.disposal != 3) {
+            base = &out.pixels;
+            pendingClear = part.disposal == 2 ? part : GifPart{};
+        }
+    }
+    if (stream) {
+        if (!input || !input->data())
+            input = std::make_unique<InputFile>(path, member.get());
+        stream->indexBlocks(*input, cancel);
+        img->frames[0].pixels = stream->decodeFrame(0, cancel, {});
+        stream->member = member;
+        stream->input = std::move(input);
+        img->stream = std::move(stream);
+    }
+    return img;
+}
+
+static Picture decodeImage(const Path &path, const std::shared_ptr<Bytes> &member, std::stop_token cancel,
+                           Region region, SIZE bounds, bool prefetch, bool raw, UINT &rawOrientation) {
+    auto *source = member.get();
+    ComPtr<IWICImagingFactory> factory;
+    check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)));
+    // Let WIC and the JPEG tile decoder read the same local file mapping.
+    // Network files, removable drives and specialized codecs keep the filename
+    // path. The read-only mapping must outlive the stream and decoder.
+    std::unique_ptr<InputFile> input;
+    auto ext = path.extension();
+    // GIFs may need the compressed data throughout playback. Prefer a
+    // share-delete mapping on local drives, including for larger GIFs.
+    if (source || same(ext, L".jpg") || same(ext, L".jpeg") || same(ext, L".jpe") || same(ext, L".jfif") ||
+        same(ext, L".png") || same(ext, L".bmp") || same(ext, L".gif"))
+        input = std::make_unique<InputFile>(path, source, source || same(ext, L".gif") ? normalBudget : previewBudget,
+                                            InputFile::Access::MapOnly);
+    ComPtr<IWICBitmapDecoder> decoder;
+    if (input && input->data()) {
+        ComPtr<IWICStream> stream;
+        check(factory->CreateStream(&stream));
+        check(stream->InitializeFromMemory(const_cast<BYTE *>(input->data()), DWORD(input->size())));
+        auto hr = factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder);
+        if (source)
+            check(hr);
+    }
+    if (!decoder) {
         check(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
                                                  WICDecodeMetadataCacheOnDemand, &decoder));
     }
     GUID format{};
     check(decoder->GetContainerFormat(&format));
-    bool gif = format == GUID_ContainerFormatGif;
+    if (format == GUID_ContainerFormatGif)
+        return gifImage(factory.Get(), decoder.Get(), path, input, member, cancel, region, bounds, prefetch);
+    if (cancel.stop_requested())
+        throw E_ABORT;
     auto img = std::make_shared<Image>();
-    UINT count = 1;
-    Bytes canvas;
-    WICColor background = 0;
-    bool cover = false;
-    if (gif) {
-        ComPtr<IWICMetadataQueryReader> header;
-        check(decoder->GetMetadataQueryReader(&header));
-        img->width = meta(header.Get(), L"/logscrdesc/Width");
-        img->height = meta(header.Get(), L"/logscrdesc/Height");
-        background = gifBackground(factory.Get(), decoder.Get(), header.Get());
-        check(decoder->GetFrameCount(&count));
-        auto size = checkedSize(img->width, img->height);
-        if (!count || count > 10000 || count > budget / size)
-            throw E_OUTOFMEMORY;
-        cover = prefetch && count > previewBudget / size;
-        if (!cover) {
-            canvas.resize(size);
-            img->frames.reserve(count);
+    ComPtr<IWICBitmapFrameDecode> frame;
+    check(decoder->GetFrame(0, &frame));
+    ComPtr<IWICMetadataQueryReader> tags;
+    frame->GetMetadataQueryReader(&tags);
+    UINT orientation = meta(tags.Get(), L"/app1/ifd/{ushort=274}", meta(tags.Get(), L"/ifd/{ushort=274}", 1));
+    if (orientation >= 2 && orientation <= 8)
+        img->orientation = orientation;
+    if (raw) {
+        rawOrientation = img->orientation;
+        // Generic TIFF may expose a thumbnail or a monochrome sensor plane as frame 0.
+        ComPtr<IWICBitmapDecoderInfo> info;
+        CLSID cls{};
+        if (SUCCEEDED(decoder->GetDecoderInfo(&info)) && SUCCEEDED(info->GetCLSID(&cls)) &&
+            cls == CLSID_WICTiffDecoder)
+            throw WINCODEC_ERR_COMPONENTNOTFOUND;
+    }
+    UINT w, h;
+    check(frame->GetSize(&w, &h));
+    if (img->orientation >= 5)
+        std::swap(bounds.cx, bounds.cy);
+    auto area = img->area = selectArea(w, h, region, bounds);
+    if (!region.w)
+        photoInfo(*img, tags.Get(), format == GUID_ContainerFormatJpeg);
+    Bytes pixels(checkedSize(area.cols(), area.rows()));
+    // A camera preview may have a different crop or lens correction even at
+    // the same aspect ratio. Scale and crop the same frame at every zoom level.
+    bool jpeg = format == GUID_ContainerFormatJpeg;
+    bool useTurbo = jpeg && !area.previewW;
+    if (useTurbo && (!input || !input->data())) {
+        // The WIC decoder already has a filename stream. It can still read
+        // the requested crop if a whole-file input buffer would not fit.
+        try {
+            input = std::make_unique<InputFile>(path, source, stillInputLimit(prefetch));
+        } catch (HRESULT hr) {
+            if (hr != E_OUTOFMEMORY)
+                throw;
+            useTurbo = false;
+        } catch (const std::bad_alloc &) {
+            useTurbo = false;
         }
     }
-    for (UINT i = 0; i < count; i++) {
+    if (!useTurbo || !jpegPixels(*input, w, h, area, pixels, cancel)) {
         if (cancel.stop_requested())
             throw E_ABORT;
-        ComPtr<IWICBitmapFrameDecode> frame;
-        check(decoder->GetFrame(i, &frame));
-        ComPtr<IWICMetadataQueryReader> tags;
-        frame->GetMetadataQueryReader(&tags);
-        UINT orientation =
-            meta(tags.Get(), L"/app1/ifd/{ushort=274}", meta(tags.Get(), L"/ifd/{ushort=274}", 1));
-        if (!gif && orientation >= 2 && orientation <= 8)
-            img->orientation = orientation;
-        if (raw) {
-            rawOrientation = img->orientation;
-            // Generic TIFF may expose a thumbnail or a monochrome sensor plane as frame 0.
-            ComPtr<IWICBitmapDecoderInfo> info;
-            CLSID cls{};
-            if (SUCCEEDED(decoder->GetDecoderInfo(&info)) && SUCCEEDED(info->GetCLSID(&cls)) &&
-                cls == CLSID_WICTiffDecoder)
-                throw WINCODEC_ERR_COMPONENTNOTFOUND;
-        }
-        UINT w, h;
-        check(frame->GetSize(&w, &h));
-        Region area{0, 0, w, h, 1};
-        UINT x = 0, y = 0;
-        WICColor clearColor = 0;
-        if (gif) {
-            x = meta(tags.Get(), L"/imgdesc/Left");
-            y = meta(tags.Get(), L"/imgdesc/Top");
-            if (!w || !h || x > img->width || w > img->width - x || y > img->height || h > img->height - y)
-                throw E_FAIL;
-            // A frame with a transparent index clears to transparent. Otherwise
-            // restoring the background must reveal the GIF's global palette color.
-            if (!meta(tags.Get(), L"/grctlext/TransparencyFlag"))
-                clearColor = background;
-            if (cover) {
-                animationCover(*img, bounds, x, y, w, h, [&](Region r, Bytes &pixels) {
-                    wicPixels(factory.Get(), frame.Get(), r, pixels);
-                }, clearColor);
-                return img;
-            }
-        } else {
-            if (img->orientation >= 5)
-                std::swap(bounds.cx, bounds.cy);
-            area = selectArea(w, h, region, bounds);
-            if (!region.w) {
-                photoInfo(*img, tags.Get(), format == GUID_ContainerFormatJpeg);
-            }
-            img->area = area;
-        }
-        auto bytes = checkedSize(area.cols(), area.rows());
-        Bytes pixels(bytes);
-        // A camera preview may have a different crop or lens correction even at
-        // the same aspect ratio. Scale and crop the same frame at every zoom level.
-        if (area.previewW || format != GUID_ContainerFormatJpeg || !jpegPixels(path, source, w, h, area, pixels, cancel)) {
-            if (cancel.stop_requested())
-                throw E_ABORT;
-            wicPixels(factory.Get(), frame.Get(), area, pixels);
-        }
-        if (!gif) {
-            img->width = area.cols();
-            img->height = area.rows();
-            img->hasTransparency = format != GUID_ContainerFormatJpeg && hasTransparency(pixels);
-            img->frames.push_back({std::move(pixels)});
-            break;
-        }
-        UINT disposal = meta(tags.Get(), L"/grctlext/Disposal");
-        UINT delay = meta(tags.Get(), L"/grctlext/Delay", 10) * 10;
-        // Restore-previous only needs the unchanged canvas and the output frame.
-        bool restore = disposal == 3 && i + 1 < count;
-        if (!i && clearColor && (restore || w != img->width || h != img->height))
-            clearPixels(canvas.data(), canvas.size() / 4, clearColor);
-        if (restore)
-            img->frames.push_back({canvas});
-        auto &destCanvas = restore ? img->frames.back().pixels : canvas;
-        for (UINT row = 0; row < h; row++) {
-            BYTE *dest = destCanvas.data() + ((row + y) * img->width + x) * 4;
-            BYTE *line = pixels.data() + row * w * 4;
-            for (UINT k = 0; k < w * 4; k += 4)
-                if (line[k + 3])
-                    memcpy(dest + k, line + k, 4);
-        }
-        if (!restore)
-            img->frames.push_back({i + 1 == count ? std::move(canvas) : canvas});
-        img->frames.back().delay = delay < 20 ? 100 : delay;
-        if (!img->hasTransparency)
-            img->hasTransparency = hasTransparency(img->frames.back().pixels);
-        if (disposal == 2 && i + 1 < count)
-            for (UINT row = 0; row < h; row++)
-                clearPixels(canvas.data() + ((row + y) * img->width + x) * 4, w, clearColor);
+        wicPixels(factory.Get(), frame.Get(), area, pixels, jpeg);
     }
+    img->width = area.cols();
+    img->height = area.rows();
+    img->hasTransparency = !jpeg && hasTransparency(pixels);
+    img->frames.push_back({std::move(pixels)});
     return img;
 }
 
@@ -729,19 +1149,21 @@ static Picture svgPreview(const InputFile &input, std::stop_token cancel, Region
 }
 
 Picture decode(const ImageFile &file, std::stop_token cancel, Region region, SIZE bounds, bool prefetch,
-               const Image *reference, RawMode mode) {
+               const Image *reference, RawMode mode, const FileStamp *stamp) {
     const Path &path = file.path;
     auto source = file.archive ? archiveData(file, cancel, prefetch) : nullptr;
     // A detail tile must use exactly the same crop as its base image. Pin the
     // chosen JPEG and its offset, or keep using the full RAW decoder.
     if (reference && reference->rawSource == Image::RawSource::EmbeddedPreview)
-        return embeddedJpeg(path, source.get(), cancel, region, bounds, reference->orientation, reference);
+        return embeddedJpeg(path, source.get(), cancel, region, bounds, reference->orientation, prefetch, reference);
     bool raw = cameraRaw(path);
     UINT orientation = 0;
     Picture img;
     bool previewFirst = raw && !reference && mode == RawMode::Preview;
     bool psd = same(path.extension(), L".psd");
-    if (same(path.extension(), L".svg")) {
+    if (same(path.extension(), L".webp")) {
+        img = webp(path, source, cancel, region, bounds, prefetch);
+    } else if (same(path.extension(), L".svg")) {
         img = svgPreview(InputFile(path, source.get(), 32u << 20), cancel, region, bounds);
     } else if (psd || same(path.extension(), L".ai")) {
         InputFile data(path, source.get(), 2ull << 30);
@@ -749,7 +1171,7 @@ Picture decode(const ImageFile &file, std::stop_token cancel, Region region, SIZ
                             region, bounds, reference);
     } else if (previewFirst) {
         try {
-            img = embeddedJpeg(path, source.get(), cancel, region, bounds, orientation);
+            img = embeddedJpeg(path, source.get(), cancel, region, bounds, orientation, prefetch);
         } catch (HRESULT hr) {
             if (hr == E_ABORT || hr == E_OUTOFMEMORY || cancel.stop_requested())
                 throw;
@@ -758,13 +1180,13 @@ Picture decode(const ImageFile &file, std::stop_token cancel, Region region, SIZ
     }
     if (!img) {
         try {
-            img = decodeImage(path, source.get(), cancel, region, bounds, prefetch, raw, orientation);
+            img = decodeImage(path, source, cancel, region, bounds, prefetch, raw, orientation);
             if (raw)
                 img->rawSource = Image::RawSource::Decoded;
         } catch (HRESULT hr) {
             if (!raw || previewFirst || reference || hr == E_ABORT || hr == E_OUTOFMEMORY || cancel.stop_requested())
                 throw;
-            img = embeddedJpeg(path, source.get(), cancel, region, bounds, orientation);
+            img = embeddedJpeg(path, source.get(), cancel, region, bounds, orientation, prefetch);
         }
     }
     if (!region.w) {
@@ -779,7 +1201,9 @@ Picture decode(const ImageFile &file, std::stop_token cancel, Region region, SIZ
         else if (img->designSource == Image::DesignSource::Thumbnail)
             ext += L" 内嵌缩略图";
         std::error_code ec;
-        auto bytes = source ? source->size() : fs::file_size(path, ec);
+        // The loader already queried the file identity and verifies it after
+        // decoding. Avoid another metadata request, especially over SMB.
+        auto bytes = source ? source->size() : stamp ? stamp->size : fs::file_size(path, ec);
         if (!ec)
             ext += L"  " +
                    (bytes >= 1048576 ? number(bytes / 1048576.) + L" MiB" : number(bytes / 1024.) + L" KiB");

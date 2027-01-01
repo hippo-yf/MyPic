@@ -1,4 +1,4 @@
-﻿#include "viewer.h"
+#include "viewer.h"
 #include <bit>
 #include <shlwapi.h>
 #include <initguid.h>
@@ -7,8 +7,12 @@
 namespace {
 using namespace NArchive::NExtract;
 constexpr size_t maxMember = 256ull << 20;
+constexpr size_t maxPackedTar = 512ull << 20;
 constexpr size_t maxNames = 16ull << 20;
 constexpr UINT maxItems = 200000;
+// Handler IDs exported by the bundled 7z.dll.
+enum Format : BYTE { Zip = 1, BZip2 = 2, Rar = 3, SevenZip = 7, Xz = 0x0c, Zstd = 0x0e,
+                     Rar5 = 0xcc, Tar = 0xee, GZip = 0xef };
 
 void requireOK(HRESULT hr) {
     if (hr != S_OK)
@@ -59,29 +63,76 @@ class Callback : public Interface {
 };
 
 class Input final : public Callback<Input, IInStream, IID_IInStream, IID_ISequentialInStream> {
-    HANDLE file;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    BYTE *buffer{};
+    size_t length{}, committed{};
+    Int64 cursor{};
   public:
     std::stop_token stop;
+    // The TAR handler needs to seek. Reserve address space for a wrapped
+    // TAR but commit only the bytes actually produced by the outer codec.
+    Input() {
+        buffer = static_cast<BYTE *>(VirtualAlloc(nullptr, maxPackedTar, MEM_RESERVE, PAGE_READWRITE));
+        if (!buffer)
+            throw E_OUTOFMEMORY;
+    }
     explicit Input(const Path &path) {
         file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE)
             throw HRESULT_FROM_WIN32(GetLastError());
     }
-    ~Input() { CloseHandle(file); }
+    ~Input() {
+        if (buffer)
+            VirtualFree(buffer, 0, MEM_RELEASE);
+        else
+            CloseHandle(file);
+    }
+    HRESULT append(const void *data, size_t size) noexcept {
+        if (size > maxPackedTar - length)
+            return HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE);
+        if (length + size > committed) {
+            constexpr size_t block = 64 << 10;
+            size_t end = (length + size + block - 1) & ~(block - 1);
+            if (!VirtualAlloc(buffer + committed, end - committed, MEM_COMMIT, PAGE_READWRITE))
+                return E_OUTOFMEMORY;
+            committed = end;
+        }
+        if (size)
+            memcpy(buffer + length, data, size);
+        length += size;
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE Read(void *data, UInt32 size, UInt32 *done) noexcept override {
         DWORD n = 0;
         if (done)
             *done = 0;
         if (stop.stop_requested())
             return E_ABORT;
-        if (!ReadFile(file, data, size, &n, nullptr))
+        if (buffer) {
+            if (size && size_t(cursor) < length) {
+                n = DWORD(std::min<size_t>(size, length - size_t(cursor)));
+                memcpy(data, buffer + cursor, n);
+                cursor += n;
+            }
+        } else if (!ReadFile(file, data, size, &n, nullptr))
             return HRESULT_FROM_WIN32(GetLastError());
         if (done)
             *done = n;
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE Seek(Int64 offset, UInt32 origin, UInt64 *pos) noexcept override {
+        if (stop.stop_requested())
+            return E_ABORT;
+        if (buffer) {
+            Int64 base = origin == STREAM_SEEK_END ? Int64(length) : origin == STREAM_SEEK_CUR ? cursor : 0;
+            if (origin > STREAM_SEEK_END || offset < -base || offset > INT64_MAX - base)
+                return STG_E_INVALIDFUNCTION;
+            cursor = base + offset;
+            if (pos)
+                *pos = cursor;
+            return S_OK;
+        }
         LARGE_INTEGER delta{}, result{};
         delta.QuadPart = offset;
         if (!SetFilePointerEx(file, delta, &result, origin))
@@ -94,7 +145,9 @@ class Input final : public Callback<Input, IInStream, IID_IInStream, IID_ISequen
 
 class Output final : public Callback<Output, ISequentialOutStream, IID_ISequentialOutStream, IID_ISequentialOutStream> {
   public:
+    ComPtr<Input> tar;
     std::shared_ptr<Bytes> bytes;
+    bool streaming = false;
     size_t written = 0;
     std::stop_token stop;
     HRESULT STDMETHODCALLTYPE Write(const void *data, UInt32 size, UInt32 *done) noexcept override {
@@ -102,9 +155,22 @@ class Output final : public Callback<Output, ISequentialOutStream, IID_ISequenti
             *done = 0;
         if (stop.stop_requested())
             return E_ABORT;
-        if (size > bytes->size() - written)
+        if (tar) {
+            HRESULT hr = tar->append(data, size);
+            if (FAILED(hr))
+                return hr;
+        } else if (streaming && size) {
+            if (size > maxMember - written)
+                return E_OUTOFMEMORY;
+            try {
+                auto p = static_cast<const BYTE *>(data);
+                bytes->insert(bytes->end(), p, p + size);
+            } catch (...) {
+                return E_OUTOFMEMORY;
+            }
+        } else if (size > bytes->size() - written)
             return E_FAIL;
-        if (size)
+        else if (size)
             memcpy(bytes->data() + written, data, size);
         written += size;
         if (done)
@@ -153,7 +219,11 @@ struct Property : PROPVARIANT {
 }
 
 struct Archive {
-    Path path;
+    Path path, singleImage;
+    bool tar = false;
+    std::optional<FileStamp> stamp;
+    std::shared_ptr<PackedTarCache> cache;
+    std::weak_ptr<Archive> unpacked;
     ComPtr<Input> input;
     ComPtr<IInArchive> reader;
     std::mutex readerMutex, cacheMutex;
@@ -170,20 +240,104 @@ const Path &ImageFile::diskPath() const { return archive ? archive->path : path;
 bool isArchive(const Path &file) {
     auto ext = file.extension();
     for (auto e : archiveExtensions)
-        if (same(ext, e))
+        if (!_wcsicmp(ext.c_str(), e))
             return true;
     return false;
 }
 
-List archiveImages(const Path &path, std::stop_token stop) {
+static UInt32 itemCount(IInArchive *reader) {
+    UInt32 count = 0;
+    requireOK(reader->GetNumberOfItems(&count));
+    if (count > maxItems)
+        throw E_OUTOFMEMORY;
+    return count;
+}
+
+static Path memberPath(const Archive &a, UInt32 index) {
+    if (!a.singleImage.empty())
+        return a.singleImage;
+    Property name(a.reader.Get(), index, kpidPath);
+    if (name.vt != VT_BSTR || !name.bstrVal || SysStringLen(name.bstrVal) > 32767)
+        return {};
+    Path path(name.bstrVal);
+    if (path.native().size() != SysStringLen(name.bstrVal))
+        return {};
+    // Many TAR writers store ./cover.jpg. The leading dot isn't a folder.
+    if (a.tar) {
+        path = path.lexically_normal();
+        if (path.has_root_path() || (!path.empty() && *path.begin() == L".."))
+            return {};
+    }
+    return path;
+}
+
+static ComPtr<Output> extractMember(Archive &a, UInt32 index, std::stop_token stop, bool unpackTar) {
+    if (stop.stop_requested())
+        throw E_ABORT;
+    a.input->stop = stop;
+    if (Property(a.reader.Get(), index, kpidEncrypted).yes())
+        throw E_ACCESSDENIED;
+    Property size(a.reader.Get(), index, kpidSize);
+    ComPtr<Extract> job;
+    job.Attach(new Extract);
+    job->target = index;
+    job->output.Attach(new Output);
+    auto &out = *job->output.Get();
+    out.stop = stop;
+    if (unpackTar) {
+        if (size.vt == VT_UI8 && size.uhVal.QuadPart > maxPackedTar)
+            throw HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE);
+        out.tar.Attach(new Input);
+        out.tar->stop = stop;
+    } else if (!a.singleImage.empty()) {
+        // Single-stream formats can omit the uncompressed size.
+        out.streaming = true;
+        out.bytes = std::make_shared<Bytes>();
+    } else {
+        if (size.vt != VT_UI8 || !size.uhVal.QuadPart)
+            throw E_FAIL;
+        if (size.uhVal.QuadPart > maxMember)
+            throw E_OUTOFMEMORY;
+        out.bytes = std::make_shared<Bytes>(size_t(size.uhVal.QuadPart));
+    }
+    requireOK(a.reader->Extract(&job->target, 1, 0, job.Get()));
+    if (!job->ok || !out.written || (out.bytes && out.written != out.bytes->size()))
+        throw E_FAIL;
+    return job->output;
+}
+
+// Only unwrap one explicitly named .tar.zip / .tar.7z / .tar.rar layer.
+// Extra directory entries or metadata beside the TAR are harmless.
+static std::optional<UInt32> tarMember(const Archive &a, std::stop_token stop) {
+    std::optional<UInt32> found;
+    auto count = itemCount(a.reader.Get());
+    for (UInt32 i = 0; i < count; ++i) {
+        if (stop.stop_requested())
+            throw E_ABORT;
+        auto member = memberPath(a, i);
+        if (!same(member.extension(), L".tar") || Property(a.reader.Get(), i, kpidIsDir).yes())
+            continue;
+        if (found)
+            throw E_FAIL;
+        found = i;
+    }
+    return found;
+}
+
+static std::shared_ptr<Archive> openArchive(const Path &path, std::stop_token stop) {
     auto a = std::make_shared<Archive>();
     a->path = path;
     a->input.Attach(new Input(path));
     a->input->stop = stop;
     auto ext = path.extension();
-    bool rar = same(ext, L".rar") || same(ext, L".cbr");
-    bool sevenZip = same(ext, L".7z") || same(ext, L".cb7");
-    BYTE format = rar ? 0xcc : sevenZip ? 7 : 1;
+    Format format = Zip;
+    if (same(ext, L".rar") || same(ext, L".cbr")) format = Rar5;
+    else if (same(ext, L".7z") || same(ext, L".cb7")) format = SevenZip;
+    else if (same(ext, L".tar")) format = Tar;
+    else if (same(ext, L".gz") || same(ext, L".tgz")) format = GZip;
+    else if (same(ext, L".xz") || same(ext, L".txz")) format = Xz;
+    else if (same(ext, L".bz2") || same(ext, L".tbz") || same(ext, L".tbz2")) format = BZip2;
+    else if (same(ext, L".zst") || same(ext, L".tzst")) format = Zstd;
     auto open = [&](BYTE id) {
         GUID cls = {0x23170f69, 0x40c1, 0x278a, {0x10, 0, 0, 1, 0x10, id, 0, 0}};
         requireOK(a->input->Seek(0, STREAM_SEEK_SET, nullptr));
@@ -192,34 +346,101 @@ List archiveImages(const Path &path, std::stop_token stop) {
         return a->reader->Open(a->input.Get(), &start, nullptr);
     };
     auto hr = open(format);
-    if (rar && hr == S_FALSE) // RAR 5 and older RAR versions use separate handlers.
-        hr = open(3);
+    if (format == Rar5 && hr == S_FALSE) // RAR 5 and older RAR versions use separate handlers.
+        hr = open(Rar);
     requireOK(hr);
-    UInt32 count = 0;
-    requireOK(a->reader->GetNumberOfItems(&count));
-    if (count > maxItems)
-        throw E_OUTOFMEMORY;
+    a->tar = format == Tar;
+    std::optional<UInt32> inner;
+    auto stem = path.stem();
+    if (format == GZip || format == Xz || format == BZip2 || format == Zstd) {
+        if (itemCount(a->reader.Get()) != 1)
+            throw E_FAIL;
+        // .tgz, .txz, .tbz[2] and .tzst always designate TAR. Ordinary
+        // compressed streams can also hold one image, e.g. photo.png.xz.
+        bool stream = same(ext, L".gz") || same(ext, L".xz") || same(ext, L".bz2") || same(ext, L".zst");
+        if (stream && !same(stem.extension(), L".tar")) {
+            auto name = supported(stem) ? stem : memberPath(*a, 0).filename();
+            if (supported(name)) {
+                a->singleImage = std::move(name);
+                return a;
+            }
+            // Avoid inflating unrelated logs and backups during folder scans.
+            if (stem.has_extension() && !same(name.extension(), L".tar"))
+                return a;
+        }
+        inner = 0;
+    } else if (!a->tar && same(stem.extension(), L".tar")) {
+        inner = tarMember(*a, stop);
+    }
+    if (inner) {
+        auto contents = extractMember(*a, *inner, stop, true);
+        a->reader->Close();
+        a->reader.Reset();
+        a->input = std::move(contents->tar);
+        requireOK(open(Tar));
+        a->tar = true;
+    }
+    return a;
+}
+
+List archiveImages(const Path &path, std::stop_token stop, std::optional<UINT> depth,
+                   std::shared_ptr<PackedTarCache> cache) {
+    auto stamp = depth ? fileStamp(path) : std::nullopt;
+    if (depth && !stamp)
+        throw E_FAIL;
+    auto a = openArchive(path, stop);
+    // Folder scans may encounter thousands of archives. Keep only the index
+    // and a file identity, not a live 7-Zip reader for every archive.
+    auto source = a;
+    if (depth) {
+        source = std::make_shared<Archive>();
+        source->path = path;
+        source->stamp = stamp;
+        if (a->tar && !same(path.extension(), L".tar"))
+            source->cache = std::move(cache);
+    }
+    auto count = itemCount(a->reader.Get());
     List result;
     size_t remaining = maxNames;
     for (UInt32 i = 0; i < count; ++i) {
         if (stop.stop_requested())
             throw E_ABORT;
-        Property name(a->reader.Get(), i, kpidPath);
-        if (name.vt != VT_BSTR || !name.bstrVal || SysStringLen(name.bstrVal) > 32767)
-            continue;
-        Path member(name.bstrVal);
-        if (member.native().size() != SysStringLen(name.bstrVal))
-            continue;
+        Path member = memberPath(*a, i);
         if (!supported(member) || Property(a->reader.Get(), i, kpidIsDir).yes())
             continue;
+        // TAR links describe another path, not an image payload. Never
+        // resolve their targets against the user's filesystem.
+        if (a->tar && (Property(a->reader.Get(), i, kpidSymLink).vt == VT_BSTR ||
+                       Property(a->reader.Get(), i, kpidHardLink).vt == VT_BSTR))
+            continue;
+        if (depth) {
+            member.make_preferred();
+            auto parent = member.parent_path();
+            if (member.has_root_path() || std::distance(parent.begin(), parent.end()) > *depth)
+                continue;
+        }
         if (member.native().size() > remaining)
             throw E_OUTOFMEMORY;
         remaining -= member.native().size();
-        result.emplace_back(std::move(member), a, i);
+        result.emplace_back(std::move(member), source, i);
     }
     std::stable_sort(result.begin(), result.end(), [&](const ImageFile &x, const ImageFile &y) {
         if (stop.stop_requested())
             throw E_ABORT;
+        if (depth) {
+            // Compare each level separately, with files before subdirectories.
+            auto i = x.path.begin(), j = y.path.begin();
+            for (;;) {
+                bool leaf = std::next(i) == x.path.end(), otherLeaf = std::next(j) == y.path.end();
+                if (leaf != otherLeaf)
+                    return leaf;
+                int order = StrCmpLogicalW(i->c_str(), j->c_str());
+                if (order || leaf)
+                    return order < 0;
+                ++i;
+                ++j;
+            }
+        }
         return StrCmpLogicalW(x.path.c_str(), y.path.c_str()) < 0;
     });
     return result;
@@ -253,23 +474,21 @@ std::shared_ptr<Bytes> archiveData(const ImageFile &file, std::stop_token stop, 
         return bytes;
     if (!prefetch)
         trimArchiveData(file, false);
-    if (Property(a.reader.Get(), file.entry, kpidEncrypted).yes())
-        throw E_ACCESSDENIED;
-    Property size(a.reader.Get(), file.entry, kpidSize);
-    if (size.vt != VT_UI8 || !size.uhVal.QuadPart)
-        throw E_FAIL;
-    if (size.uhVal.QuadPart > maxMember)
-        throw E_OUTOFMEMORY;
-    ComPtr<Extract> job;
-    job.Attach(new Extract);
-    job->target = file.entry;
-    job->output.Attach(new Output);
-    job->output->bytes = std::make_shared<Bytes>(size_t(size.uhVal.QuadPart));
-    a.input->stop = job->output->stop = stop;
-    requireOK(a.reader->Extract(&job->target, 1, 0, job.Get()));
-    auto bytes = job->output->bytes;
-    if (!job->ok || job->output->written != bytes->size())
-        throw E_FAIL;
+    auto reader = a.reader ? file.archive : a.unpacked.lock();
+    if (!reader) {
+        // Only the most recently used compressed TAR has a strong reference
+        // in the folder cache. Do not keep every archive expanded after a scan.
+        if (a.cache)
+            a.cache->store(nullptr);
+        reader = openArchive(a.path, stop);
+    }
+    if (a.stamp && (fileStamp(a.path) != a.stamp || memberPath(*reader, file.entry) != file.path))
+        throw HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+    if (a.cache) {
+        a.unpacked = reader;
+        a.cache->store(reader);
+    }
+    auto bytes = extractMember(*reader, file.entry, stop, false)->bytes;
     if (!prefetch) {
         std::lock_guard cacheGuard(a.cacheMutex);
         if (stop.stop_requested())

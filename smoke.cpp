@@ -1,9 +1,11 @@
 #define MYPIC_TEST
 #include "main.cpp"
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <map>
 #include <psapi.h>
+#include <webp/demux.h>
 static bool associationsTest() {
     std::map<wstring, wstring> values;
     auto write = [&](const wstring &key, LPCWSTR name, const wstring &value) {
@@ -11,15 +13,21 @@ static bool associationsTest() {
         return ERROR_SUCCESS;
     };
     for (wstring path : {L"C:\\old\\MyPic.exe", L"D:\\图片 目录\\MyPic.exe"}) {
-        if (registerViewer(path, write) || values.size() != 7 + 2 * std::size(associationExtensions))
+        if (registerViewer(path, write) || values.size() != 8 + 5 * std::size(associationExtensions))
             return false;
-        if (values[L"Software\\Classes\\MyPic.Image\\shell\\open\\command|"] != L"\"" + path + L"\" \"%1\"" ||
+        auto command = L"\"" + path + L"\" \"%1\"";
+        if (values[L"Software\\Classes\\MyPic.Image\\shell|"] != L"open" ||
+            values[L"Software\\Classes\\MyPic.Image\\shell\\open\\command|"] != command ||
             values[L"Software\\RegisteredApplications|MyPic"] != L"Software\\MyPic\\Capabilities")
             return false;
-        for (wstring ext : associationExtensions)
+        for (wstring ext : associationExtensions) {
+            auto verb = L"Software\\Classes\\SystemFileAssociations\\" + ext + L"\\shell\\MyPic.Open";
             if (values[L"Software\\MyPic\\Capabilities\\FileAssociations|" + ext] != L"MyPic.Image" ||
+                values[verb + L"|"] != L"用 MyPic 打开" || values[verb + L"\\command|"] != command ||
+                values[verb + L"|Icon"] != L"\"" + path + L"\",0" ||
                 !values.contains(L"Software\\Classes\\" + ext + L"\\OpenWithProgids|MyPic.Image"))
                 return false;
+        }
     }
     auto read = [&](const wstring &key, wstring &value) {
         auto it = values.find(key + L"|");
@@ -71,27 +79,69 @@ static bool associationsTest() {
         return ERROR_SUCCESS;
     };
     auto erase = [&](const wstring &key, LPCWSTR name) {
+        if (!name) {
+            if (!key.ends_with(L"\\shell\\MyPic.Open"))
+                return ERROR_ACCESS_DENIED;
+            auto count = std::erase_if(values, [&](const auto &value) {
+                return value.first.starts_with(key + L"|") || value.first.starts_with(key + L"\\");
+            });
+            return count ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
+        }
         return values.erase(key + L"|" + name) ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
     };
+    // Opening an archive and changing its Windows association are separate.
+    // Keep an existing archive manager and previously registered ZIP untouched.
+    const auto filter = App::openFilter();
+    const wstring patterns = L";" + wstring(filter + wcslen(filter) + 1) + L";";
+    const wstring capabilities = wstring(associationKey) + L"|";
+    values[classes + L".zip|"] = L"ArchiveManager.ZIP";
+    values[capabilities + L".zip"] = L"MyPic.Image";
+    for (wstring ext : archiveExtensions) {
+        bool comic = ext == L".cbz" || ext == L".cb7" || ext == L".cbr";
+        bool selectable = std::find(formatExtensions.begin(), formatExtensions.end(), ext) != formatExtensions.end();
+        if (selectable != comic || !isArchive(L"sample" + ext) || patterns.find(L";*" + ext + L";") == wstring::npos)
+            return false;
+    }
     auto previous = registeredFormats(namedRead);
     AssociationSelection selected{};
     for (size_t i = 0; i < formatExtensions.size(); ++i) {
         wstring ext = formatExtensions[i];
-        selected[i] = ext == L".png" || ext == L".nef" || ext == L".svg" || ext == L".cbz";
+        selected[i] = ext == L".png" || ext == L".nef" || ext == L".svg" || ext == L".cbz" ||
+                      ext == L".cb7" || ext == L".cbr";
     }
+    auto otherVerb = classes + L"SystemFileAssociations\\.png\\shell\\Other.Open\\command|";
+    values[otherVerb] = L"Other";
     failed.clear();
     if (applyFormats(L"test", previous, selected, namedRead, write, erase, failed) ||
         !failed.empty() || registeredFormats(namedRead) != selected || values[classes + L".jpg|"] != L"other" ||
         values[classes + L".gif|"] != L"" || !values.contains(classes + L".gif|") ||
         values.contains(classes + L".tiff|") || values.contains(backup + L".jpg") ||
         values[classes + L".svg|"] != L"MyPic.Image" || values[classes + L".cbz|"] != L"MyPic.Image" ||
+        values[classes + L".cb7|"] != L"MyPic.Image" || values[classes + L".cbr|"] != L"MyPic.Image" ||
+        values[classes + L".zip|"] != L"ArchiveManager.ZIP" || values[capabilities + L".zip"] != L"MyPic.Image" ||
         values[classes + L".psd|"] != L"Photoshop.Image" || values[classes + L".ai|"] != L"Illustrator.Artwork")
         return false;
+    // A portable install can move and older versions lack the context verb.
+    erase(viewerVerbKey(L".png"), nullptr);
+    if (applyFormats(L"D:\\My Pic\\MyPic.exe", selected, selected, namedRead, write, erase, failed) ||
+        values[backup + L".png"] != L"=png" || values[otherVerb] != L"Other")
+        return false;
+    for (size_t i = 0; i < formatExtensions.size(); ++i) {
+        auto verb = viewerVerbKey(formatExtensions[i]);
+        if (values.contains(verb + L"|") != selected[i] ||
+            values.contains(verb + L"|Icon") != selected[i] ||
+            values.contains(verb + L"\\command|") != selected[i] ||
+            (selected[i] && values[verb + L"\\command|"] != L"\"D:\\My Pic\\MyPic.exe\" \"%1\""))
+            return false;
+    }
     if (applyFormats(L"test", selected, {}, namedRead, write, erase, failed) ||
         registeredFormats(namedRead) != AssociationSelection{} || values[classes + L".svg|"] != L"Existing.Svg" ||
         values[classes + L".png|"] != L"png" || values.contains(classes + L".cbz|") ||
-        values.contains(classes + L".nef\\OpenWithProgids|MyPic.Image"))
+        values.contains(classes + L".nef\\OpenWithProgids|MyPic.Image") || values[otherVerb] != L"Other")
         return false;
+    for (const auto &[key, value] : values)
+        if (key.find(L"\\shell\\MyPic.Open") != wstring::npos || key.find(L"UserChoice") != wstring::npos)
+            return false;
     selected.fill(false);
     selected[0] = true;
     if (applyFormats(L"test", {}, selected, namedRead, denied, erase, failed) != ERROR_ACCESS_DENIED ||
@@ -105,7 +155,10 @@ static bool associationsTest() {
     if (applyFormats(L"test", selected, {}, namedRead, write, erase, failed) != ERROR_INVALID_DATA ||
         values[classes + L".jpg|"] != L"MyPic.Image" || registeredFormats(namedRead) != selected)
         return false;
-    return registerViewer(L"test", [](auto &&...) { return ERROR_ACCESS_DENIED; }) == ERROR_ACCESS_DENIED;
+    if (registerViewer(L"test", [](auto &&...) { return ERROR_ACCESS_DENIED; }) != ERROR_ACCESS_DENIED)
+        return false;
+    std::cout << "Image and comic associations, read-only archive support, reapply and restore PASS" << std::endl;
+    return true;
 }
 static bool edgeTest(App &app, RECT r) {
     auto screen = GetDC(app.win);
@@ -283,7 +336,7 @@ static bool menuTest(const App &app, ActionsMenu &menu, HDC dc = nullptr) {
                 if (!id || id >= seen.size() || seen[id])
                     return false;
                 seen[id] = true;
-                bool preference = (id >= SetDefaults && id <= RawHighQuality) || (id >= InfoAll && id <= DepthAll) ||
+                bool preference = (id >= SetDefaults && id <= RawHighQuality) || (id >= InfoAll && id <= EscCloseWindow) ||
                                   (id >= SlideLoop && id <= SlideEffectLast) || id >= ThemeFirst;
                 if (preference || (id == OpenSettings && parent != menu.root))
                     return false;
@@ -299,7 +352,124 @@ static bool menuTest(const App &app, ActionsMenu &menu, HDC dc = nullptr) {
            seen[Fit] == browsing && seen[Right] == browsing && seen[Copy] == browsing &&
            seen[SlideBeginning] == browsing && seen[SlideCurrent] == (browsing && !app.slides.active) &&
            seen[SlidePause] == app.slides.active && seen[SlideStop] == app.slides.active &&
-           seen[Pause] == (browsing && app.pic && app.pic->frames.size() > 1);
+           seen[Pause] == (browsing && app.animated()) && seen[PreviousFrame] == seen[Pause] &&
+           seen[NextFrame] == seen[Pause] && seen[RateFirst] == seen[Pause] && seen[RateLast] == seen[Pause];
+}
+// Sample the real offscreen client at paint boundaries, including the period
+// between background erasure and owner draw. A final WM_PRINT misses flashes.
+struct SettingsTabProbe {
+    SettingsDialog &panel;
+    UiSurface first, second;
+    UiSurface *last = &first, *next = &second;
+    bool watching = false, ok = true;
+    int changes = 0;
+    explicit SettingsTabProbe(SettingsDialog &p) : panel(p) {
+        RECT r{};
+        GetClientRect(p.win, &r);
+        ok = first.create(r.right, r.bottom) && second.create(r.right, r.bottom) &&
+             SetWindowSubclass(p.win, observe, 1, DWORD_PTR(this));
+        for (auto &b : p.buttons)
+            ok = ok && SetWindowSubclass(b.window, observe, 1, DWORD_PTR(this));
+    }
+    ~SettingsTabProbe() {
+        RemoveWindowSubclass(panel.win, observe, 1);
+        for (auto &b : panel.buttons)
+            RemoveWindowSubclass(b.window, observe, 1);
+    }
+    bool capture(UiSurface &frame) const {
+        HDC dc = GetDCEx(panel.win, nullptr, DCX_CACHE);
+        if (!dc)
+            return false;
+        bool copied = BitBlt(frame.dc, 0, 0, frame.width, frame.height, dc, 0, 0, SRCCOPY);
+        ReleaseDC(panel.win, dc);
+        GdiFlush();
+        return copied;
+    }
+    void sample() {
+        if (!ok || !capture(*next)) {
+            ok = false;
+            return;
+        }
+        // Hover and focus can legitimately change in the tab strip.
+        for (int i = panel.ui->px(40) * last->width; i < last->width * last->height; ++i)
+            if ((last->pixels[i] ^ next->pixels[i]) & 0xffffff) {
+                ++changes;
+                break;
+            }
+        std::swap(last, next);
+    }
+    static LRESULT CALLBACK observe(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
+        auto &probe = *reinterpret_cast<SettingsTabProbe *>(data);
+        bool paint = probe.watching && (msg == WM_ERASEBKGND || msg == WM_PAINT || msg == WM_DRAWITEM);
+        if (paint)
+            probe.sample();
+        auto result = DefSubclassProc(w, msg, wp, lp);
+        if (paint)
+            probe.sample();
+        return result;
+    }
+};
+
+static bool settingsTabFrames(SettingsDialog &panel) {
+    using D = SettingsDialog;
+    HWND dlg = panel.win;
+    SettingsTabProbe probe(panel);
+    RedrawWindow(dlg, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    for (auto [page, key] : {std::pair{D::Browsing, 0}, {D::Zoom, VK_RIGHT}, {D::Playback, 0},
+                             {D::System, 0}, {D::Appearance, VK_RIGHT}, {D::System, VK_LEFT}, {D::System, 0}}) {
+        HWND tab = GetDlgItem(dlg, D::tabId + page);
+        int expected = page != panel.page;
+        if (!probe.ok || !probe.capture(*probe.last))
+            return false;
+        probe.changes = 0;
+        probe.watching = true;
+        if (key) {
+            MSG msg{GetFocus(), WM_KEYDOWN, WPARAM(key)};
+            if (!panel.translate(msg))
+                return false;
+        } else {
+            SendMessage(dlg, WM_SETCURSOR, WPARAM(tab), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+            RedrawWindow(dlg, nullptr, nullptr, RDW_ALLCHILDREN | RDW_UPDATENOW);
+            LPARAM point = MAKELPARAM(panel.ui->px(35), panel.ui->px(16));
+            SendMessage(tab, WM_LBUTTONDOWN, MK_LBUTTON, point);
+            probe.sample();
+            SendMessage(tab, WM_LBUTTONUP, 0, point);
+            if (panel.hot != tab)
+                return false;
+        }
+        probe.sample();
+        // Drain only work queued by the switch before forcing a reference repaint.
+        RedrawWindow(dlg, nullptr, nullptr, RDW_ALLCHILDREN | RDW_UPDATENOW);
+        probe.sample();
+        probe.watching = false;
+        if (!probe.ok || panel.page != page || GetFocus() != tab)
+            return false;
+        if (probe.changes != expected) {
+            std::cerr << "Settings tab " << page << " at " << panel.ui->dpi << " DPI: "
+                      << probe.changes << " content changes, expected " << expected << "\n";
+            return false;
+        }
+        for (auto &b : panel.buttons)
+            if (bool(IsWindowVisible(b.window)) != (b.page < 0 || b.page == page))
+                return false;
+        auto &first = *probe.last, &repainted = *probe.next;
+        RedrawWindow(dlg, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        if (!probe.capture(repainted))
+            return false;
+        int different = 0;
+        for (int p = 0; p < first.width * first.height; ++p)
+            different += ((first.pixels[p] ^ repainted.pixels[p]) & 0xffffff) != 0;
+        if (different) {
+            std::cerr << "Settings tab " << page << " at " << panel.ui->dpi << " DPI: "
+                      << different << " pixels changed on repaint\n";
+            return false;
+        }
+        // The active tab underline must be part of the captured frame.
+        auto &s = *panel.ui;
+        if (GetPixel(first.dc, s.px(8 + page * 88 + 44), s.px(38)) != nativeColor(s.c.accent))
+            return false;
+    }
+    return true;
 }
 static bool settingsTest(App &app) {
     using D = SettingsDialog;
@@ -326,7 +496,7 @@ static bool settingsTest(App &app) {
     app.action(OpenSettings);
     if (panel.win != dlg || !IsWindowVisible(dlg) || !IsWindowEnabled(app.win) || GetWindow(dlg, GW_OWNER) != app.win)
         return fail(__LINE__);
-    for (auto [first, last] : {std::pair{SetDefaults, RawHighQuality}, {InfoAll, DepthAll},
+    for (auto [first, last] : {std::pair{SetDefaults, RawHighQuality}, {InfoAll, EscCloseWindow},
                               {SlideLoop, SlideEffectLast}, {ThemeFirst, ThemeLast}})
         for (int i = first; i <= last; ++i)
             if (!GetDlgItem(dlg, D::control(Action(i))))
@@ -337,10 +507,40 @@ static bool settingsTest(App &app) {
         SendMessage(dlg, WM_DPICHANGED, MAKELONG(dpi, dpi), reinterpret_cast<LPARAM>(&original));
         RECT client{};
         GetClientRect(dlg, &client);
+        UiSurface measure;
+        if (!measure.create(1, 1))
+            return fail(__LINE__);
+        SelectObject(measure.dc, panel.ui->captionFont);
+        for (auto label : D::otherArchives) {
+            SIZE extent{};
+            if (!GetTextExtentPoint32W(measure.dc, label, int(wcslen(label)), &extent) ||
+                extent.cx > panel.ui->px(465 - 122) || extent.cy > panel.ui->px(D::archiveLine)) {
+                std::cerr << "Archive text at " << dpi << " DPI needs " << extent.cx << "x" << extent.cy << std::endl;
+                return fail(__LINE__);
+            }
+        }
+        std::vector<RECT> systemControls;
         for (const auto &b : panel.buttons) {
             RECT r{};
             GetWindowRect(b.window, &r);
             MapWindowPoints(nullptr, dlg, reinterpret_cast<POINT *>(&r), 2);
+            if (b.page == D::System && GetDlgCtrlID(b.window) != D::control(SetDefaults)) {
+                RECT overlap{};
+                for (const auto &other : systemControls)
+                    if (IntersectRect(&overlap, &r, &other))
+                        return fail(__LINE__);
+                systemControls.push_back(r);
+                wchar_t text[64]{};
+                int length = GetWindowTextW(b.window, text, int(std::size(text)));
+                SIZE extent{};
+                if (!length || !GetTextExtentPoint32W(measure.dc, text, length, &extent) ||
+                    r.bottom > panel.ui->px(D::archiveTop - 2) || extent.cx > r.right - r.left || extent.cy > r.bottom - r.top) {
+                    std::cerr << "Format control " << GetDlgCtrlID(b.window) << " at " << dpi << " DPI needs "
+                              << extent.cx << "x" << extent.cy << ", available " << r.right - r.left << "x"
+                              << r.bottom - r.top << "\n";
+                    return fail(__LINE__);
+                }
+            }
             if (IsRectEmpty(&r) || r.left < 0 || r.top < 0 || r.right > client.right || r.bottom > client.bottom) {
                 std::cerr << "scale " << dpi << " control " << GetDlgCtrlID(b.window) << " at " << r.left
                           << "," << r.top << "-" << r.right << "," << r.bottom << " inside "
@@ -348,6 +548,8 @@ static bool settingsTest(App &app) {
                 return fail(__LINE__);
             }
         }
+        if (!settingsTabFrames(panel))
+            return fail(__LINE__);
     }
     auto click = [&](int id) {
         auto child = GetDlgItem(panel.win, id);
@@ -357,39 +559,82 @@ static bool settingsTest(App &app) {
         return true;
     };
     auto choose = [&](Action action) { return click(D::control(action)) && app.selected(action); };
-    for (int i = 0; i < D::PageCount; ++i) {
-        if (!click(D::tabId + i) || panel.page != i)
-            return fail(__LINE__);
-        for (auto &b : panel.buttons)
-            if (bool(IsWindowVisible(b.window)) != (b.page < 0 || b.page == i))
-                return fail(__LINE__);
-        RedrawWindow(dlg, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-    }
     // Do not invoke the Windows file association command in a UI test.
     auto apply = GetDlgItem(dlg, D::control(SetDefaults));
+    panel.original = panel.formats = panel.defaults = {};
+    panel.refresh();
     if (!IsWindowVisible(apply) || IsWindowEnabled(apply))
         return fail(__LINE__);
+    panel.original[0] = panel.formats[0] = true;
+    panel.refresh();
+    if (!IsWindowEnabled(apply) || !panel.formatHint().starts_with(L"1 项待确认") ||
+        panel.formatHint().find(L"选择其他应用 → MyPic → 始终") == wstring::npos)
+        return fail(__LINE__);
+    panel.defaults[0] = true;
+    if (panel.formatHint().find(L"双击") == wstring::npos || !click(D::formatId) ||
+        !IsWindowEnabled(apply) || !panel.formatHint().starts_with(L"点击「应用」"))
+        return fail(__LINE__);
+    panel.original = {};
+    if (panel.formatHint().find(L"未选格式") == wstring::npos)
+        return fail(__LINE__);
+    panel.defaults = {};
+    panel.refresh();
     for (int i = 0; i < int(formatExtensions.size()); ++i) {
         auto expected = panel.original;
-        expected[i] = !expected[i];
+        expected[i] = true;
         if (!click(D::formatId + i) || panel.formats != expected || !IsWindowEnabled(apply) ||
             !click(D::formatId + i) || panel.formats != panel.original || IsWindowEnabled(apply))
             return fail(__LINE__);
     }
+    // Only comics have buttons. Other archive names are painted as text.
+    auto buttonId = [&](const wstring &label) {
+        for (int i = 0; i < int(formatExtensions.size()); ++i) {
+            wchar_t text[64]{};
+            GetDlgItemTextW(dlg, D::formatId + i, text, int(std::size(text)));
+            if (label == text)
+                return D::formatId + i;
+        }
+        return 0;
+    };
+    int cbz = buttonId(L"CBZ");
+    if (std::size(D::groups) != 4 || wstring(D::groups[3].title) != L"漫画压缩包" ||
+        D::groupEnd(3) - D::groups[3].first != 3 || !cbz || !buttonId(L"CB7") || !buttonId(L"CBR") ||
+        buttonId(L"ZIP") || buttonId(L"GZ / TGZ / TAR.GZ") || GetDlgItem(dlg, D::formatId + int(formatExtensions.size())))
+        return fail(__LINE__);
+    for (auto ext : archiveExtensions) {
+        wstring name(ext + 1);
+        CharUpperBuffW(name.data(), DWORD(name.size()));
+        if (buttonId(name))
+            continue;
+        if (std::none_of(std::begin(D::otherArchives), std::end(D::otherArchives),
+                         [&](LPCWSTR line) { return wstring(line).find(name) != wstring::npos; }))
+            return fail(__LINE__);
+    }
+    panel.defaults[cbz - D::formatId] = true;
+    panel.refresh();
+    auto button = GetDlgItem(dlg, cbz);
+    UpdateWindow(button);
+    RECT bounds{};
+    GetClientRect(button, &bounds);
+    HDC dc = GetDC(button);
+    auto color = GetPixel(dc, bounds.right - 2 * panel.ui->px(2), panel.ui->px(4));
+    ReleaseDC(button, dc);
+    if (color != nativeColor(panel.ui->c.accent) || !click(cbz) || panel.selectedInGroup(3) != 1 ||
+        !click(cbz) || panel.formats != panel.original)
+        return fail(__LINE__);
+    panel.defaults = {};
+    panel.refresh();
     for (size_t g = 0; g < std::size(D::groups); ++g) {
         int select = D::groupId + 2 * int(g);
         auto expected = panel.original;
+        size_t end = g + 1 < std::size(D::groups) ? D::groups[g + 1].first : formatExtensions.size();
         for (bool all : {true, false}) {
-            std::fill(expected.begin() + D::groups[g].first, expected.begin() + D::groupEnd(g), all);
+            std::fill(expected.begin() + D::groups[g].first, expected.begin() + end, all);
             if (!click(select + !all) || panel.formats != expected ||
+                panel.selectedInGroup(g) != (all ? D::groupEnd(g) - D::groups[g].first : 0) ||
                 bool(IsWindowEnabled(apply)) != (expected != panel.original))
                 return fail(__LINE__);
         }
-        for (size_t i = D::groups[g].first; i < D::groupEnd(g); ++i)
-            if (panel.original[i] && !click(D::formatId + int(i)))
-                return fail(__LINE__);
-        if (panel.formats != panel.original || IsWindowEnabled(apply))
-            return fail(__LINE__);
     }
     if (!click(D::tabId))
         return fail(__LINE__);
@@ -400,6 +645,10 @@ static bool settingsTest(App &app) {
     }
     if (!choose(InfoBasic) || !choose(InfoOff) || !choose(InfoAll))
         return fail(__LINE__);
+    if (!app.selected(EscRestoreBorder) || app.selected(EscCloseWindow) || !choose(EscCloseWindow) ||
+        app.selected(EscRestoreBorder) || !choose(EscRestoreBorder) ||
+        GetPrivateProfileIntW(L"View", L"CloseOnBorderlessEsc", 1, ini.c_str()) != 0 || !choose(EscCloseWindow))
+        return fail(__LINE__);
     auto key = [&](UINT vk) {
         MSG msg{GetDlgItem(panel.win, D::tabId + panel.page), WM_KEYDOWN, vk};
         return panel.translate(msg);
@@ -408,7 +657,8 @@ static bool settingsTest(App &app) {
         !click(D::control(TogglePreload)) || app.preload)
         return fail(__LINE__);
     auto edit = GetDlgItem(dlg, D::DepthEdit);
-    if (IsWindowEnabled(edit) || !choose(ToggleSubfolders) || app.scanDepth() != 1 || !IsWindowEnabled(edit) ||
+    if (IsWindowEnabled(GetDlgItem(dlg, D::control(ToggleArchives))) || app.includeArchives ||
+        IsWindowEnabled(edit) || !choose(ToggleSubfolders) || !choose(ToggleArchives) || app.scanDepth() != 1 || !IsWindowEnabled(edit) ||
         !click(D::DepthPlus) || app.scanDepth() != 2 || !click(D::DepthMinus) || app.scanDepth() != 1)
         return fail(__LINE__);
     MSG enter{edit, WM_KEYDOWN, VK_RETURN};
@@ -418,6 +668,9 @@ static bool settingsTest(App &app) {
     SetWindowText(edit, L"0");
     if (!panel.translate(enter) || app.scanDepth() != 143 || !choose(DepthAll) || app.scanDepth() != UINT_MAX ||
         IsWindowEnabled(edit) || !choose(DepthLimited) || app.scanDepth() != 143)
+        return fail(__LINE__);
+    // Repeat after the theme change with the numeric edit enabled.
+    if (!click(D::tabId) || !settingsTabFrames(panel) || !click(D::tabId + D::Browsing))
         return fail(__LINE__);
     if (!key(VK_RIGHT) || panel.page != D::Zoom || !choose(ZoomWheel) || !choose(ZoomWindowFollow))
         return fail(__LINE__);
@@ -470,12 +723,12 @@ static bool settingsTest(App &app) {
     Slideshow saved;
     saved.read(ini);
     app.zoomWithCtrl = true;
-    app.windowFollowsZoom = app.includeSubfolders = false;
+    app.closeOnBorderlessEsc = app.windowFollowsZoom = app.includeSubfolders = app.includeArchives = false;
     app.readControls();
     if (App::readRawMode(ini) != RawMode::HighQuality || saved.intervalMs != 4700 ||
-        !saved.loop || saved.effect != app.slides.effect ||
+        !saved.loop || saved.effect != app.slides.effect || !app.selected(EscCloseWindow) ||
         GetPrivateProfileIntW(L"View", L"Preload", 1, ini.c_str()) ||
-        app.wheelStep != 37 || app.zoomWithCtrl || !app.windowFollowsZoom || app.scanDepth() != 143 ||
+        app.wheelStep != 37 || app.zoomWithCtrl || !app.windowFollowsZoom || !app.includeArchives || app.scanDepth() != 143 ||
         GetPrivateProfileIntW(L"View", L"Theme", 0, ini.c_str()) != std::size(themes) - 1)
         return fail(__LINE__);
     if (!click(IDOK) || panel.win || IsWindow(dlg))
@@ -493,7 +746,7 @@ static bool settingsTest(App &app) {
     DestroyWindow(app.win);
     app.preferences.clear();
     fs::remove(ini);
-    std::cout << "Settings, group selection, themes, slider pixels, depth, keyboard and persistence PASS\n";
+    std::cout << "Settings, tab frames, group selection, themes, slider pixels, depth, keyboard and persistence PASS\n";
     return !panel.win;
 }
 static bool popupTest(App &app, const Path &path) {
@@ -592,7 +845,135 @@ static ULONGLONG cpuUs() {
     auto ticks = [](FILETIME t) { return (ULONGLONG(t.dwHighDateTime) << 32) + t.dwLowDateTime; };
     return (ticks(kernel) + ticks(user)) / 10;
 }
+// Measure fixed work on the isolated desktop. No sleeps or user files, and
+// no polling timers in the per-frame timings. These are submission costs.
+static bool benchmark(App &app, const Path &root) {
+    using Clock = std::chrono::steady_clock;
+    app.preferences.clear();
+    app.preload = false;
+    auto measure = [&](const char *name, auto run) {
+        IO_COUNTERS before{}, after{};
+        auto process = GetCurrentProcess();
+        GetProcessIoCounters(process, &before);
+        auto cpu = cpuUs();
+        auto start = Clock::now();
+        run();
+        auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        cpu = cpuUs() - cpu;
+        GetProcessIoCounters(process, &after);
+        PROCESS_MEMORY_COUNTERS_EX m{};
+        GetProcessMemoryInfo(process, reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&m), sizeof(m));
+        std::cout << name << " wall_ms=" << elapsed << " cpu_ms=" << cpu / 1000.
+                  << " reads=" << after.ReadOperationCount - before.ReadOperationCount
+                  << " read_KiB=" << (after.ReadTransferCount - before.ReadTransferCount) / 1024
+                  << " writes=" << after.WriteOperationCount - before.WriteOperationCount
+                  << " private_KiB=" << m.PrivateUsage / 1024 << " peak_WS_KiB=" << m.PeakWorkingSetSize / 1024
+                  << std::endl;
+    };
+    auto scan = root / "scan";
+    auto count = folderImages(scan, {}, UINT_MAX).size();
+    if (!count)
+        return false;
+    measure("scan", [&] {
+        for (int i = 0; i < 12; ++i)
+            if (folderImages(scan, {}, UINT_MAX).size() != count)
+                throw E_FAIL;
+    });
+    ImageFile photo(root / "photo.jpg");
+    auto preview = [&] { return decode(photo, {}, {}, {1180, 800}); };
+    auto pic = preview();
+    measure("jpeg", [&] {
+        for (int i = 0; i < 12; ++i)
+            pic = preview();
+    });
+    app.files = {photo};
+    app.pic = std::move(pic);
+    app.adapt();
+    ShowWindow(app.win, SW_SHOWNOACTIVATE);
+    UpdateWindow(app.win);
+    app.setBorderMode(BorderFollow);
+    UpdateWindow(app.win);
+    app.windowFollowsZoom = true;
+    app.wheelStep = 25;
+    if (!app.g.bitmap)
+        return false;
+    measure("caption", [&] {
+        for (int i = 0; i < 240; ++i) {
+            app.updateCaption({LONG(app.W) - 12, i % 2 ? -1 : 5});
+            UpdateWindow(app.win);
+        }
+    });
+    std::vector<double> samples;
+    measure("zoom", [&] {
+        for (int i = 0; i < 20; ++i) {
+            app.zoomBy(i % 2 ? -1.f : 1.f);
+            while (app.zoomMotion) {
+                auto start = Clock::now();
+                app.stepZoom();
+                samples.push_back(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+            }
+        }
+    });
+    if (samples.size() != 20 * App::transitionFrames)
+        return false;
+    std::sort(samples.begin(), samples.end());
+    std::cout << "frames=" << samples.size() << " p50_ms=" << samples[samples.size() / 2]
+              << " p95_ms=" << samples[samples.size() * 95 / 100] << std::endl;
+    measure("gif", [&] {
+        for (int i = 0; i < 6; ++i) {
+            auto animation = decode(ImageFile(root / "animation.gif"), {});
+            if (animation->frames.size() < 2)
+                throw E_FAIL;
+        }
+    });
+    return true;
+}
+static bool largeStillCheck(App &app, const ImageFile &file) {
+    constexpr SIZE view{7680, 4800};
+    app.pic = decode(file, {}, {}, view, true);
+    auto &img = *app.pic;
+    if (img.animationPreview || img.frames.size() != 1 || img.sourceWidth() != 16000 ||
+        img.sourceHeight() != 10000 || img.size() > previewBudget || img.area != img.fittedRegion(view))
+        return false;
+    auto fitted = img.fittedRegion(view, false, 8192);
+    auto rotated = img.fittedRegion({view.cy, view.cx}, true, 8192);
+    if (fitted != rotated || fitted.cols() != UINT(view.cx) || fitted.rows() != UINT(view.cy))
+        return false;
+    auto sample = [&](Region area, UINT w, UINT h) {
+        auto detail = decode(file, {}, area, {}, false, &img);
+        if (detail->area != area || detail->width != w || detail->height != h ||
+            detail->frames[0].pixels.size() != size_t(w) * h * 4)
+            return false;
+        auto color = [&](UINT x, UINT y) {
+            auto px = uint64_t(x - area.x) * w / area.w, py = uint64_t(y - area.y) * h / area.h;
+            UINT pixel;
+            std::memcpy(&pixel, detail->frames[0].pixels.data() + 4 * (py * w + px), 4);
+            return pixel;
+        };
+        std::cout << w << "x" << h << " static view, bytes " << detail->size() << std::endl;
+        return color(6200, 6400) == 0xffd77f3e && color(7400, 5800) == 0xff0f1a2c;
+    };
+    if (!sample(fitted, view.cx, view.cy))
+        return false;
+    // A 1:1 crop on a large display should not be forced down to half size.
+    app.W = 5120;
+    app.H = 3600;
+    app.fit = false;
+    app.z = 1;
+    app.dx = app.dy = 0;
+    auto tile = app.visible();
+    if (tile.step != 1 || tile.w < 5120 || tile.h < 3500 || tile.w >= img.sourceWidth() ||
+        tile.x > 6200 || tile.y > 5800 || tile.x + tile.w <= 7400 || tile.y + tile.h <= 6400 ||
+        !sample(tile, tile.w, tile.h))
+        return false;
+    // Explicit full-size request above the old 512 MiB allocation ceiling.
+    return sample({0, 0, 16000, 10000}, 16000, 10000);
+}
+
 static bool zoomCheck(App &app, const ImageFile &file) {
+    // Check free zoom from Fit for every file. Do not inherit the previous
+    // image's edge-clamped reading mode, which is exercised by --reading.
+    app.pic.reset();
     app.resetView();
     app.pic = decode(file, {}, {}, {640, 480}, false, nullptr, app.rawMode);
     app.adapt();
@@ -757,6 +1138,124 @@ static bool transparencyTest() {
     return true;
 }
 
+static ComPtr<IWICBitmap> memoryCanvas(App &app) {
+    ComPtr<IWICImagingFactory> wic;
+    ComPtr<ID2D1Factory> factory;
+    check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)));
+    check(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf()));
+    auto props = RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
+    app.g = Graphics{};
+    app.g.width = UINT(app.W);
+    app.g.height = UINT(app.H);
+    app.g.gpuRequested = app.preferGpu();
+    ComPtr<IWICBitmap> target;
+    check(wic->CreateBitmap(app.g.width, app.g.height, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &target));
+    check(factory->CreateWicBitmapRenderTarget(target.Get(), props, &app.g.dc));
+    return target;
+}
+
+// Independent reference for (1 - cos(t/6 * pi)) / 2 at t = 0, 1, ..., 6.
+static constexpr std::array<double, 7> zoomProgress{
+    0, .0669872981, .25, .5, .75, .9330127019, 1};
+static_assert(zoomProgress.size() == App::transitionFrames + 1);
+
+// Reuse the previous frame, then compare against a redraw over a contrasting clear.
+static bool zoomTrailPixels() {
+    App app;
+    app.borderMode = BorderFixed;
+    app.windowFollowsZoom = true;
+    app.fit = false;
+    app.pic = std::make_shared<Image>();
+    constexpr UINT w = 320, h = 200;
+    app.pic->width = w;
+    app.pic->height = h;
+    app.W = float(w);
+    app.H = float(h);
+    Bytes pattern(w * h * 4);
+    for (UINT y = 0; y < h; ++y)
+        for (UINT x = 0; x < w; ++x)
+            if ((x / 13 + y / 11) % 2)
+                std::fill_n(pattern.data() + (y * w + x) * 4, 4, 255);
+    app.pic->frames.push_back({std::move(pattern)});
+    auto target = memoryCanvas(app);
+    Bytes actual(w * h * 4), clean(actual.size());
+    app.zoomMotion.emplace();
+    for (unsigned i = 0; i <= 2 * App::transitionFrames; ++i) {
+        app.z = float(i <= App::transitionFrames ? .6 + .48 * zoomProgress[i]
+                                                  : 1.08 - .48 * zoomProgress[i - App::transitionFrames]);
+        app.paint();
+        check(target->CopyPixels(nullptr, w * 4, UINT(actual.size()), actual.data()));
+        if (actual == clean)
+            return false;
+        app.g.dc->BeginDraw();
+        app.g.dc->Clear(ColorF(0xff00ff));
+        check(app.g.dc->EndDraw());
+        app.paint();
+        check(target->CopyPixels(nullptr, w * 4, UINT(clean.size()), clean.data()));
+        if (actual != clean) {
+            std::cerr << "Residual pixels at zoom frame " << i << std::endl;
+            return false;
+        }
+    }
+    std::cout << "Offscreen zoom in/out pixel comparison PASS" << std::endl;
+    return true;
+}
+
+// Render an opaque panorama into odd-sized windows and inspect every edge pixel.
+static bool followEdgePixels() {
+    App app;
+    app.borderMode = BorderFollow;
+    app.windowFollowsZoom = true;
+    app.pic = std::make_shared<Image>();
+    app.pic->width = 997;
+    app.pic->height = 317;
+    app.pic->frames.push_back({Bytes(997 * 317 * 4, 255)});
+    ComPtr<IWICImagingFactory> wic;
+    ComPtr<ID2D1Factory> factory;
+    check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)));
+    check(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf()));
+    auto props = RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
+    for (int turn : {0, 1, 2, 3}) {
+        app.turns = turn;
+        for (UINT length : {174u, 177u, 257u, 511u, 753u}) {
+            float scale = length / 997.f;
+            UINT shorter = UINT(std::lround(317 * scale));
+            UINT w = turn % 2 ? shorter : length, h = turn % 2 ? length : shorter;
+            app.W = float(w);
+            app.H = float(h);
+            app.g = Graphics{};
+            app.g.width = w;
+            app.g.height = h;
+            ComPtr<IWICBitmap> target;
+            check(wic->CreateBitmap(w, h, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &target));
+            check(factory->CreateWicBitmapRenderTarget(target.Get(), props, &app.g.dc));
+            Bytes pixels(w * h * 4);
+            for (bool fit : {true, false}) {
+                app.fit = fit;
+                app.relativeZoom = !fit;
+                app.z = scale;
+                app.adapt();
+                if (!fit) {
+                    app.dx = turn % 2 ? -.49f : .49f;
+                    app.dy = turn < 2 ? -.49f : .49f;
+                }
+                app.paint();
+                check(target->CopyPixels(nullptr, w * 4, UINT(pixels.size()), pixels.data()));
+                for (UINT y = 0; y < h; ++y)
+                    for (UINT x = 0; x < w; ++x)
+                        if ((!x || !y || x == w - 1 || y == h - 1) && pixels[(y * w + x) * 4] != 255) {
+                            std::cerr << "Border value " << int(pixels[(y * w + x) * 4]) << " at " << x << "," << y << " in " << w << "x" << h << std::endl;
+                            return false;
+                        }
+            }
+        }
+    }
+    std::cout << "Borderless edge pixels: fit, zoom and four rotations PASS" << std::endl;
+    return true;
+}
+
 // Exercise Direct2D's real layer and clipping behavior without depending on a
 // visible desktop. The incoming slide is blue and the outgoing one is red.
 static bool slidePixels() {
@@ -782,16 +1281,20 @@ static bool slidePixels() {
     auto next = solid(0xff0000ff);
     Bytes pixels(w * h * 4);
     for (auto effect : {SlideEffect::Fade, SlideEffect::Left, SlideEffect::Up, SlideEffect::Reveal}) {
-        for (float t : {0.f, .5f, 1.f}) {
+        for (unsigned i = 0; i <= App::transitionFrames; ++i) {
+            float t = float(i) / App::transitionFrames;
+            float progress = t * t * (3 - 2 * t);
+            UINT inset = UINT(std::floor(w * (1 - progress) / 2));
             g.dc->BeginDraw();
             g.drawTransition(next, effect, t, 0);
             check(g.dc->EndDraw());
             check(surface->CopyPixels(nullptr, w * 4, UINT(pixels.size()), pixels.data()));
             for (UINT y : {15, 70}) {
                 for (UINT x : {10, 60, 105, 145}) {
-                    int blue = t == 0 ? 0 : t == 1 ? 255 : effect == SlideEffect::Fade ? 128 :
-                               255 * (effect == SlideEffect::Left ? x >= w / 2 :
-                                      effect == SlideEffect::Up ? y >= h / 2 : x >= w / 4 && x < 3 * w / 4);
+                    int blue = effect == SlideEffect::Fade ? int(std::round(255 * progress)) :
+                               255 * (effect == SlideEffect::Left ? x >= std::round(w * (1 - progress)) :
+                                      effect == SlideEffect::Up ? y >= std::round(h * (1 - progress)) :
+                                      x >= inset && x < w - inset);
                     auto pixel = pixels.data() + (y * w + x) * 4;
                     if (std::abs(pixel[0] - blue) > 2 || std::abs(pixel[2] + blue - 255) > 2) {
                         std::cerr << "Effect " << int(effect) << " t=" << t << " at " << x << "," << y
@@ -806,11 +1309,798 @@ static bool slidePixels() {
     return true;
 }
 
+// Check the exact offscreen surface handed to UpdateLayeredWindow, before
+// Direct2D releases it. Repainting from the final transform misses stale frames.
+static bool zoomLayerMatches(HWND window, LPARAM size) {
+    auto &app = *reinterpret_cast<App *>(GetWindowLongPtr(window, GWLP_USERDATA));
+    auto layer = app.zoomOverlay;
+    constexpr auto flags = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+    if (!layer || !app.zoomMotion || !IsWindowVisible(layer) || GetWindow(layer, GW_OWNER) != window ||
+        (GetWindowLongPtr(layer, GWL_EXSTYLE) & flags) != flags ||
+        (!app.borderless() && (GetWindowLongPtr(window, GWL_STYLE) & WS_CAPTION) != WS_CAPTION))
+        return false;
+    RECT r{}, client{};
+    POINT origin{};
+    if (!GetWindowRect(layer, &r) || !ClientToScreen(window, &origin) || !GetClientRect(window, &client) ||
+        !EqualRect(&r, &app.zoomMotion->canvas) || client.right != LOWORD(size) || client.bottom != HIWORD(size))
+        return false;
+    OffsetRect(&client, origin.x, origin.y);
+    auto desktop = App::desktopBounds();
+    return IntersectRect(&client, &client, &desktop) && client.left >= r.left && client.top >= r.top &&
+           client.right == r.right && client.bottom == r.bottom && r.left >= desktop.left && r.top >= desktop.top;
+}
+static bool zoomAlignment(App &app) {
+    HWND win = app.win;
+    app.preferences.clear();
+    app.files = {L"alignment.png"};
+    app.pic = std::make_shared<Image>();
+    constexpr int w = 995, h = 613;
+    app.pic->width = w;
+    app.pic->height = h;
+    Bytes pixels(w * h * 4, 255);
+    std::vector<D2D1_POINT_2F> marks;
+    for (int y : {64, h / 2, h - 65})
+        for (int x : {96, w / 2, w - 97}) {
+            marks.push_back(Point2F(x + .5f, y + .5f));
+            for (int j = -9; j <= 9; ++j)
+                for (int i = -9; i <= 9; ++i) {
+                    float a = std::max(0.f, 1 - (i * i + j * j) / 81.f);
+                    std::fill_n(pixels.data() + 4 * ((y + j) * w + x + i), 3, BYTE(255 * (1 - a * a)));
+                }
+        }
+    app.pic->frames.push_back({std::move(pixels)});
+    app.action(ZoomWindowFollow);
+    app.action(ZoomWheel);
+    app.setWheelStep(25);
+    MONITORINFO monitor{sizeof(monitor)};
+    GetMonitorInfo(MonitorFromWindow(win, MONITOR_DEFAULTTONEAREST), &monitor);
+    auto work = monitor.rcWork;
+    LONG sw = work.right - work.left, sh = work.bottom - work.top;
+    auto rect = [&] {
+        RECT r{};
+        GetWindowRect(win, &r);
+        return r;
+    };
+    auto screenView = [&] {
+        POINT p{};
+        ClientToScreen(win, &p);
+        return app.view() * Matrix3x2F::Translation(float(p.x), float(p.y));
+    };
+    ShowWindow(win, SW_SHOWNOACTIVATE);
+    struct Probe {
+        unsigned frames = 0, layers = 0, stale = 0;
+        RECT canvas{}, visible{};
+        Bytes image;
+    } probe;
+    auto inspect = +[](HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) -> LRESULT {
+        auto &state = *reinterpret_cast<Probe *>(data);
+        auto &viewer = *reinterpret_cast<App *>(GetWindowLongPtr(window, GWLP_USERDATA));
+        if (msg == zoomLayerSubmitted) {
+            ++state.frames;
+            ++state.layers;
+            UiSurface copy;
+            POINT origin{};
+            RECT r{};
+            if (!zoomLayerMatches(window, lp) || !ClientToScreen(window, &origin) ||
+                !GetWindowRect(viewer.zoomOverlay, &r) || !copy.create(r.right - r.left, r.bottom - r.top) ||
+                !BitBlt(copy.dc, 0, 0, copy.width, copy.height, HDC(wp), 0, 0, SRCCOPY) || !GdiFlush()) {
+                ++state.stale;
+            } else {
+                if (viewer.zoomMotion->frame == 1)
+                    state.canvas = r;
+                if (state.canvas.left != r.left || state.canvas.top != r.top)
+                    ++state.stale;
+                state.visible = viewer.visibleClient();
+                int x = origin.x + state.visible.left - r.left, y = origin.y + state.visible.top - r.top;
+                int w = state.visible.right - state.visible.left, h = state.visible.bottom - state.visible.top;
+                state.image.resize(size_t(w) * h * 4);
+                for (int v = 0; v < copy.height; ++v) {
+                    auto row = copy.pixels + size_t(v) * copy.width;
+                    bool inside = v >= y && v < y + h;
+                    if (inside)
+                        std::memcpy(state.image.data() + size_t(v - y) * w * 4, row + x, size_t(w) * 4);
+                    for (int u = 0; u < copy.width; ++u)
+                        if ((row[u] >> 24) != (inside && u >= x && u < x + w ? 255u : 0u))
+                            ++state.stale;
+                }
+            }
+            return 0;
+        }
+        if (msg != WM_SIZE || !viewer.pendingZoom || viewer.zoomLayered)
+            return DefSubclassProc(window, msg, wp, lp);
+        ++state.frames;
+        auto result = DefSubclassProc(window, msg, wp, lp);
+        if (viewer.fullPaint || viewer.g.width != LOWORD(lp) || viewer.g.height != HIWORD(lp))
+            ++state.stale;
+        return result;
+    };
+    if (!SetWindowSubclass(win, inspect, 10, DWORD_PTR(&probe)))
+        return false;
+    struct RemoveProbe {
+        HWND window;
+        SUBCLASSPROC proc;
+        ~RemoveProbe() { RemoveWindowSubclass(window, proc, 10); }
+    } guard{win, inspect};
+    auto whiteEdges = [&] {
+        auto area = probe.visible;
+        int cols = area.right - area.left, rows = area.bottom - area.top;
+        const auto &image = probe.image;
+        if (!cols || !rows || image.size() != size_t(cols) * rows * 4)
+            return false;
+        for (int x = 0; x < cols; ++x)
+            if ((!area.top && image[4 * x] != 255) ||
+                (area.bottom == app.H && image[4 * ((rows - 1) * cols + x)] != 255))
+                return false;
+        for (int y = 0; y < rows; ++y)
+            if ((!area.left && image[4 * y * cols] != 255) ||
+                (area.right == app.W && image[4 * ((y + 1) * cols - 1)] != 255))
+                return false;
+        return true;
+    };
+    auto run = [&](Action mode, int turn, LONG width, LONG height) {
+        app.action(mode);
+        app.turns = turn;
+        SetWindowPos(win, nullptr, work.left + (sw - width) / 2, work.top + (sh - height) / 2,
+                     width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+        app.action(Fit);
+        UpdateWindow(win);
+        probe = {};
+        auto start = rect();
+        POINT anchor{LONG(app.W * .31f), LONG(app.bottom() * .68f)};
+        ClientToScreen(win, &anchor);
+        POINT initialOrigin{};
+        ClientToScreen(win, &initialOrigin);
+        float initialWidth = app.W, initialHeight = app.bottom();
+        auto first = screenView();
+        float initial = app.z, error = 0;
+        double rasterError = 0;
+        for (int delta : {120, -120}) {
+            HWND cover = nullptr;
+            SendMessage(win, WM_MOUSEWHEEL, MAKEWPARAM(0, WORD(delta)), MAKELPARAM(anchor.x, anchor.y));
+            for (unsigned i = 0; i < App::transitionFrames; ++i) {
+                if (!app.zoomMotion)
+                    return false;
+                probe.image.clear();
+                app.stepZoom();
+                if (!i)
+                    cover = app.zoomOverlay;
+                bool inMotion = i + 1 < App::transitionFrames;
+                if (app.zoomLayered != inMotion || bool(app.zoomOverlay) != inMotion ||
+                    (inMotion && app.zoomOverlay != cover) || (!inMotion && cover && IsWindow(cover)) ||
+                    (GetWindowLongPtr(win, GWL_EXSTYLE) & WS_EX_LAYERED))
+                    return false;
+                auto m = screenView();
+                float scale = app.z / initial;
+                double expected = delta > 0 ? 1 + .25 * zoomProgress[i + 1] : 1.25 - .25 * zoomProgress[i + 1];
+                if (std::abs(scale - expected) > .00001)
+                    return false;
+                const auto &image = probe.image;
+                int cols = int(app.W), rows = int(app.H);
+                POINT origin{};
+                if (!ClientToScreen(win, &origin) || image.size() != size_t(cols) * rows * 4)
+                    return false;
+                auto expectedX = anchor.x + (initialOrigin.x + initialWidth / 2 - anchor.x) * scale;
+                auto expectedY = anchor.y + (initialOrigin.y + initialHeight / 2 - anchor.y) * scale;
+                if (std::abs(origin.x + app.W / 2 - expectedX) > .501f ||
+                    std::abs(origin.y + app.bottom() / 2 - expectedY) > .501f)
+                    return false;
+                if (mode == BorderFollow && !whiteEdges())
+                    return false;
+                for (auto p : marks) {
+                    auto a = first.TransformPoint(p), b = m.TransformPoint(p);
+                    double x = anchor.x + (a.x - anchor.x) * scale, y = anchor.y + (a.y - anchor.y) * scale;
+                    error = std::max({error, float(std::abs(b.x - x)), float(std::abs(b.y - y))});
+                    int cx = int(x - origin.x), cy = int(y - origin.y), radius = int(11 * app.z) + 2;
+                    double mass = 0, sx = 0, sy = 0;
+                    for (int v = cy - radius; v <= cy + radius; ++v)
+                        for (int u = cx - radius; u <= cx + radius; ++u) {
+                            if (v < 0 || v >= rows || u < 0 || u >= cols)
+                                return false;
+                            double weight = 255 - image[4 * (v * cols + u)];
+                            mass += weight;
+                            sx += weight * (u + .5);
+                            sy += weight * (v + .5);
+                        }
+                    if (!mass)
+                        return false;
+                    rasterError = std::max({rasterError, std::abs(sx / mass + origin.x - x),
+                                            std::abs(sy / mass + origin.y - y)});
+                }
+            }
+        }
+        auto end = rect();
+        auto name = mode == BorderOff ? "Framed" : mode == BorderFixed ? "Borderless" : "Borderless fit";
+        std::cout << name << " " << width << "x" << height << " max grid error (px) " << error;
+        std::cout << ", max marker error (px) " << rasterError;
+        std::cout << ", layered " << probe.layers << "/" << probe.frames << ", stale " << probe.stale << std::endl;
+        return EqualRect(&start, &end) && error < .025f && rasterError < .08 && !probe.stale &&
+               app.g.width == UINT(app.W) && app.g.height == UINT(app.H) &&
+               probe.frames == 2 * App::transitionFrames && probe.layers == probe.frames;
+    };
+    LONG width = std::min(sw * 3 / 5, 1093L) | 1, height = sh / 2 | 1;
+    for (auto mode : {BorderOff, BorderFixed})
+        if (!run(mode, 0, width, height))
+            return false;
+    LONG landscape = std::min(width, LONG(sh * .72 * w / h));
+    LONG portrait = std::min(sh * 3 / 5, 913L);
+    // 796 / 995 * 1.25 is exactly 1:1, with a fractional origin.
+    if ((sw >= 1000 && sh >= 620 && !run(BorderFollow, 0, 796, 490)) ||
+        !run(BorderFollow, 0, landscape, std::lround(double(landscape) * h / w)) ||
+        !run(BorderFollow, 1, std::lround(double(portrait) * h / w), portrait))
+        return false;
+
+    // Each mode must release the live layer before ordinary painting resumes.
+    for (auto mode : {BorderOff, BorderFixed, BorderFollow}) {
+        app.action(mode);
+        for (int interrupt = 0; interrupt < 3; ++interrupt) {
+            // Give every interruption its own starting rectangle. Repeated
+            // partial zoom-ins would otherwise reach the monitor limit.
+            LONG cw = mode == BorderFollow ? std::lround(double(portrait) * h / w) : width;
+            LONG ch = mode == BorderFollow ? portrait : height;
+            SetWindowPos(win, nullptr, work.left + (sw - cw) / 2, work.top + (sh - ch) / 2,
+                         cw, ch, SWP_NOZORDER | SWP_NOACTIVATE);
+            app.action(Fit);
+            UpdateWindow(win);
+            app.zoomBy(1);
+            app.stepZoom();
+            app.stepZoom();
+            auto cover = app.zoomOverlay;
+            if (!app.zoomLayered || !cover) {
+                std::cout << "Missing live layer " << mode << " / " << interrupt << std::endl;
+                return false;
+            }
+            if (interrupt == 0) {
+                SendMessage(win, WM_ENTERSIZEMOVE, 0, 0);
+                SendMessage(win, WM_EXITSIZEMOVE, 0, 0);
+            } else if (interrupt == 1) {
+                app.action(Full);
+                if (!app.full || app.zoomLayered || app.zoomOverlay)
+                    return false;
+                app.action(Full);
+            } else {
+                app.action(mode == BorderOff ? BorderFixed : BorderOff);
+            }
+            UpdateWindow(win);
+            if (app.zoomMotion || app.fullPaint || app.zoomLayered || app.zoomOverlay ||
+                (cover && IsWindow(cover)) || (GetWindowLongPtr(win, GWL_EXSTYLE) & WS_EX_LAYERED) ||
+                app.g.width != UINT(app.W) || app.g.height != UINT(app.H)) {
+                std::cout << "Incomplete layer release " << mode << " / " << interrupt << std::endl;
+                return false;
+            }
+        }
+    }
+    app.action(BorderFollow);
+    std::cout << "Layer release on move, fullscreen and mode change PASS" << std::endl;
+
+    // Fit a portrait into a minimum-width window with a rounded-up height.
+    // The fractional difference must not trigger an image-only shrink.
+    auto minimum = app.minWindowSize();
+    SendMessage(win, WM_ENTERSIZEMOVE, 0, 0);
+    SetWindowPos(win, nullptr, work.left, work.top, minimum.x, LONG(std::ceil(double(minimum.x) * w / h)),
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+    SendMessage(win, WM_EXITSIZEMOVE, 0, 0);
+    app.action(Fit);
+    UpdateWindow(win);
+    auto fitted = app.z;
+    app.action(Minus);
+    if (app.W != minimum.x || app.zoomMotion || app.z != fitted || !app.fit)
+        return false;
+
+    // Reach the largest fitted viewport, then zoom locally about a
+    // different pointer without submitting any more window resizes.
+    app.turns = 0;
+    LONG large = LONG(.93 * std::min(double(sw), double(sh) * w / h));
+    LONG tall = std::lround(double(large) * h / w);
+    SetWindowPos(win, nullptr, work.left + (sw - large) / 2, work.top + (sh - tall) / 2, large, tall,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    app.action(Fit);
+    UpdateWindow(win);
+    probe = {};
+    POINT center{work.left + sw / 2, work.top + sh / 2};
+    float start = app.z, ceiling = std::min(float(sw) / w, float(sh) / h);
+    app.zoomBy(2, center);
+    for (unsigned i = 0; i < App::transitionFrames; ++i) {
+        probe.image.clear();
+        app.stepZoom();
+        auto area = probe.visible;
+        int cols = area.right - area.left, rows = area.bottom - area.top;
+        int x = int(app.W / 2) - area.left, y = int(app.H / 2) - area.top;
+        // A readable but blank GPU surface must not count as a submitted image.
+        if (std::abs(app.z - (start + (ceiling - start) * zoomProgress[i + 1])) > .00001 ||
+            !app.atRoundedImageSize() || !whiteEdges() || x < 0 || x + cols / 10 >= cols || y < 0 || y >= rows ||
+            probe.image[4 * (y * cols + x)] > 96 || probe.image[4 * (y * cols + x + cols / 10)] < 240)
+            return false;
+    }
+    std::cout << "Maximum fitted client " << app.W << "x" << app.H << ", target "
+              << app.g.width << "x" << app.g.height << ", layered " << probe.layers
+              << "/" << probe.frames << ", stale " << probe.stale << std::endl;
+    if (probe.frames != App::transitionFrames || probe.stale || probe.layers != probe.frames ||
+        app.zoomLayered || (GetWindowLongPtr(win, GWL_EXSTYLE) & WS_EX_LAYERED) ||
+        (app.W != sw && app.H != sh) || !app.g.bitmap || app.g.width != app.W || app.g.height != app.H)
+        return false;
+    auto atMax = rect();
+    POINT local{atMax.left + LONG(app.W * .27f), atMax.top + LONG(app.H * .63f)};
+    auto inverse = screenView();
+    if (!inverse.Invert())
+        return false;
+    auto selected = inverse.TransformPoint(Point2F(float(local.x), float(local.y)));
+    auto device = app.g.dc.Get();
+    auto began = App::TransitionClock::now();
+    for (int count : {1, 1, -1, -1}) {
+        app.zoomBy(float(count), count > 0 ? local : POINT{atMax.right - 1, atMax.top + 1});
+        for (unsigned i = 0; i < App::transitionFrames; ++i) {
+            float prev = app.z;
+            app.stepZoom();
+            auto current = rect();
+            auto point = screenView().TransformPoint(selected);
+            if (!EqualRect(&current, &atMax) || (app.z - prev) * count <= 0 || app.g.dc.Get() != device ||
+                app.zoomOverlay || !app.coversViewport(app.z, app.W, app.H, app.dx, app.dy) ||
+                (count > 0 && (std::abs(point.x - local.x) > .025f || std::abs(point.y - local.y) > .025f)))
+                return false;
+        }
+    }
+    auto elapsed = std::chrono::duration<double, std::milli>(App::TransitionClock::now() - began).count();
+    std::cout << "Local zoom, 24 frames, " << elapsed / 24 << " ms/frame, no window resize PASS" << std::endl;
+    if (probe.layers != App::transitionFrames || std::abs(app.z - ceiling) > .00001 || !app.atRoundedImageSize())
+        return false;
+    app.zoomBy(-1, local);
+    while (app.zoomMotion)
+        app.stepZoom();
+    if (probe.layers != 2 * App::transitionFrames || probe.stale || app.W >= atMax.right - atMax.left ||
+        std::abs(app.z / ceiling - .8f) > .00001f || !app.atRoundedImageSize() || !whiteEdges())
+        return false;
+
+    // Move the pointer between opposite corners while the first detent is
+    // still in flight. Each subsequent frame must hold the newly selected point.
+    LONG cw = std::min(701L, std::min(sw, sh) / 2), ch = std::lround(double(cw) * h / w);
+    SetWindowPos(win, nullptr, work.left + (sw - cw) / 2, work.top + (sh - ch) / 2, cw, ch,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    app.action(Fit);
+    UpdateWindow(win);
+    probe = {};
+    auto cornerZoom = [&](bool nearStart, int steps, unsigned frames) {
+        auto r = rect();
+        POINT p = nearStart ? POINT{r.left + 1, r.top + 1} : POINT{r.right - 1, r.bottom - 1};
+        auto inverse = screenView();
+        if (!inverse.Invert())
+            return false;
+        auto source = inverse.TransformPoint(Point2F(float(p.x), float(p.y)));
+        app.zoomBy(float(steps), p);
+        for (unsigned i = 0; i < frames; ++i) {
+            probe.image.clear();
+            app.stepZoom();
+            auto point = screenView().TransformPoint(source);
+            if (!whiteEdges() || std::abs(point.x - p.x) > .025f || std::abs(point.y - p.y) > .025f)
+                return false;
+        }
+        return !probe.stale;
+    };
+    if (!cornerZoom(true, -1, 2) || !cornerZoom(false, -1, App::transitionFrames) ||
+        !cornerZoom(false, 2, App::transitionFrames) || app.zoomMotion || app.zoomOverlay)
+        return false;
+    std::cout << "Pointer change during animation and four-edge coverage PASS" << std::endl;
+
+    // At a work-area edge, keep the window and image together as they move.
+    SetWindowPos(win, nullptr, work.left, work.top, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE);
+    app.action(Fit);
+    UpdateWindow(win);
+    float atEdge = app.z;
+    POINT topLeft{work.left + 1, work.top + 1};
+    probe = {};
+    app.zoomBy(1, POINT{work.left + cw - 1, work.top + ch - 1});
+    for (unsigned i = 0; i < App::transitionFrames; ++i) {
+        probe.image.clear();
+        app.stepZoom();
+        if (!whiteEdges() || !app.atRoundedImageSize() || rect().left != work.left || rect().top != work.top)
+            return false;
+    }
+    if (std::abs(app.z / atEdge - 1.25f) > .00001f)
+        return false;
+    app.zoomBy(-1, topLeft);
+    for (unsigned i = 0; i < App::transitionFrames; ++i) {
+        float previous = app.z;
+        probe.image.clear();
+        app.stepZoom();
+        if (app.z >= previous || !app.atRoundedImageSize() || !whiteEdges())
+            return false;
+    }
+    if (probe.stale || std::abs(app.z - atEdge) > .00001f)
+        return false;
+    app.action(ZoomWindowFixed);
+    app.action(Fit);
+    app.zoomBy(-1, topLeft);
+    if (app.zoomMotion || !app.fit)
+        return false;
+    app.action(ZoomWindowFollow);
+    std::cout << "Work-area edges, opposite-corner reversal and fixed-size coverage PASS" << std::endl;
+
+    // A 1:1 icon cannot fill even the minimum window. Reject it in
+    // picture-follow mode, but keep 1:1 available in fixed-aspect mode.
+    app.resetView();
+    app.pic = std::make_shared<Image>();
+    app.pic->width = 32;
+    app.pic->height = 16;
+    app.pic->frames.push_back({Bytes(32 * 16 * 4, 255)});
+    SetWindowPos(win, nullptr, work.left, work.top, 2 * minimum.y, minimum.y,
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+    app.action(Fit);
+    UpdateWindow(win);
+    app.action(Actual);
+    if (!app.fit || app.z != minimum.y / 16.f)
+        return false;
+    app.action(BorderFixed);
+    app.action(Actual);
+    UpdateWindow(win);
+    app.action(Minus);
+    if (app.z != 1 || app.zoomMotion || app.H != minimum.y)
+        return false;
+    app.action(ZoomWindowFixed);
+    app.action(Minus);
+    for (unsigned i = 0; i < App::transitionFrames; ++i)
+        app.stepZoom();
+    std::cout << "Minimum window, 1:1 icon and fixed-window zoom " << app.z << std::endl;
+    return !app.zoomMotion && std::abs(app.z - .8f) < .0001f && app.H == minimum.y;
+}
+
+// A 201x134 borderless window used to become 234x134 at 175% DPI when
+// Windows reapplied the invisible title bar's minimum width during a drag.
+static bool smallWindowDrag(App &app) {
+    HWND win = app.win;
+    app.preferences.clear();
+    app.files = {L"small-window.png"};
+    app.pic = std::make_shared<Image>();
+    app.pic->width = 1200;
+    app.pic->height = 800;
+    app.pic->frames.push_back({Bytes(1200 * 800 * 4, 255)});
+    app.action(BorderFollow);
+    app.action(ZoomWheel);
+    app.setWheelStep(43);
+    ShowWindow(win, SW_SHOWNOACTIVATE);
+    auto covered = [&](LONG w, LONG h) {
+        RECT client{};
+        if (!GetClientRect(win, &client) || client.right != w || client.bottom != h || app.W != w || app.H != h) {
+            std::cerr << "Requested " << w << "x" << h << ", got " << app.W << "x" << app.H << std::endl;
+            return false;
+        }
+        UpdateWindow(win);
+        auto original = std::move(app.g);
+        auto target = memoryCanvas(app);
+        app.paint();
+        Bytes pixels(size_t(w) * h * 4);
+        check(target->CopyPixels(nullptr, w * 4, UINT(pixels.size()), pixels.data()));
+        app.g = std::move(original);
+        if (std::all_of(pixels.begin(), pixels.end(), [](BYTE c) { return c == 255; }))
+            return true;
+        std::cerr << "Exposed pixels at " << w << "x" << h << " offset " << app.dx << "," << app.dy << std::endl;
+        return false;
+    };
+    // Submit the same size as a normal interactive move. SWP_NOSENDCHANGING
+    // would bypass the native constraints and hide the regression.
+    constexpr UINT flags = SWP_NOACTIVATE | SWP_NOZORDER;
+    auto drag = [&](WPARAM edge, LONG w, LONG h) {
+        RECT r{200, 150, 200 + w, 150 + h};
+        SendMessage(win, edge ? WM_SIZING : WM_MOVING, edge, LPARAM(&r));
+        return SetWindowPos(win, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
+    };
+    for (int turn : {0, 1}) {
+        app.turns = turn;
+        app.action(ZoomWindowFollow);
+        SetWindowPos(win, nullptr, 150, 100, turn ? 192 : 288, turn ? 288 : 192, flags);
+        app.action(Fit);
+        UpdateWindow(win);
+        // The off-center wheel detent also leaves a fractional image offset.
+        SendMessage(win, WM_MOUSEWHEEL, MAKEWPARAM(0, WORD(-WHEEL_DELTA)),
+                    MAKELPARAM(150 + (turn ? 44 : 40), 100 + (turn ? 40 : 44)));
+        while (app.zoomMotion)
+            app.stepZoom();
+        LONG w = turn ? 134 : 201, h = turn ? 201 : 134;
+        if (!covered(w, h))
+            return false;
+        auto z = app.z, dx = app.dx, dy = app.dy;
+        SendMessage(win, WM_ENTERSIZEMOVE, 0, 0);
+        if (!drag(0, w, h))
+            return false;
+        SendMessage(win, WM_EXITSIZEMOVE, 0, 0);
+        if (!covered(w, h) || app.z != z || app.dx != dx || app.dy != dy)
+            return false;
+        app.action(Full);
+        app.action(Full);
+        if (!covered(w, h))
+            return false;
+        for (WPARAM edge = WMSZ_LEFT; edge <= WMSZ_BOTTOMRIGHT; ++edge) {
+            SendMessage(win, WM_ENTERSIZEMOVE, 0, 0);
+            for (LONG length : {600L, 201L}) {
+                LONG width = turn ? length * 2 / 3 : length, height = turn ? length : length * 2 / 3;
+                if (!drag(edge, width, height) || !covered(width, height))
+                    return false;
+            }
+            SendMessage(win, WM_EXITSIZEMOVE, 0, 0);
+        }
+        app.action(ZoomWindowFixed);
+        SendMessage(win, WM_ENTERSIZEMOVE, 0, 0);
+        if (!drag(WMSZ_BOTTOMRIGHT, 2 * w, 2 * h) || !covered(w, h))
+            return false;
+        SendMessage(win, WM_EXITSIZEMOVE, 0, 0);
+    }
+    std::cout << "Small window move, fullscreen restore, eight resize handles and coverage at "
+              << GetDpiForWindow(win) << " DPI PASS" << std::endl;
+    return true;
+}
+
+static bool wheelBursts(App &app) {
+    HWND win = app.win;
+    app.preferences.clear();
+    app.files = {L"wheel.png"};
+    app.pic = std::make_shared<Image>();
+    app.pic->width = 1200;
+    app.pic->height = 800;
+    app.pic->frames.push_back({Bytes(1200 * 800 * 4, 255)});
+    app.action(BorderFollow);
+    app.action(ZoomWindowFollow);
+    app.action(ZoomWheel);
+    app.setWheelStep(43);
+    MONITORINFO monitor{sizeof(monitor)};
+    GetMonitorInfo(MonitorFromWindow(win, MONITOR_DEFAULTTONEAREST), &monitor);
+    auto work = monitor.rcWork;
+    LONG cx = (work.left + work.right) / 2, cy = (work.top + work.bottom) / 2;
+    auto reset = [&](int w, int h) {
+        app.action(Fit);
+        SetWindowPos(win, nullptr, cx - w / 2, cy - h / 2, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+    };
+    auto wheel = [&](int delta, int offset = 0) {
+        SendMessage(win, WM_MOUSEWHEEL, MAKEWPARAM(0, WORD(delta)), MAKELPARAM(cx + 45 + offset, cy - 67));
+    };
+    auto finish = [&] {
+        while (app.zoomMotion)
+            app.stepZoom();
+    };
+    auto responsive = [&](int sign) {
+        float prev = app.z;
+        wheel(sign * WHEEL_DELTA);
+        finish();
+        return (app.z - prev) * sign > 0 && app.coversViewport(app.z, app.W, app.H, app.dx, app.dy);
+    };
+    // The full picture fits at the work-area limit, including in a framed
+    // client with an unscaled toolbar. Further input affects only the image.
+    for (auto mode : {BorderOff, BorderFixed, BorderFollow}) {
+        app.action(mode);
+        reset(mode == BorderFollow ? 600 : 900, mode == BorderFollow ? 400 : 650);
+        auto covered = [&] { return app.coversViewport(app.z, app.W, app.bottom(), app.dx, app.dy); };
+        wheel(8 * WHEEL_DELTA);
+        for (unsigned i = 0; i < App::transitionFrames; ++i) {
+            float prev = app.z;
+            app.stepZoom();
+            if (app.z <= prev || (mode == BorderFollow && !app.atRoundedImageSize()))
+                return false;
+        }
+        float peak = app.z;
+        RECT edge{};
+        GetWindowRect(win, &edge);
+        if (!app.atRoundedImageSize() || app.full || edge.left < work.left || edge.right > work.right ||
+            edge.top < work.top || edge.bottom > work.bottom ||
+            (edge.right - edge.left != work.right - work.left && edge.bottom - edge.top != work.bottom - work.top))
+            return false;
+        wheel(WHEEL_DELTA);
+        finish();
+        if (std::abs(app.z / peak - 1.43f) > .00001f || !covered())
+            return false;
+        wheel(-WHEEL_DELTA, -160);
+        for (unsigned i = 0; i < App::transitionFrames; ++i) {
+            float prev = app.z;
+            app.stepZoom();
+            RECT current{};
+            GetWindowRect(win, &current);
+            if (app.z >= prev || !EqualRect(&edge, &current) || !covered())
+                return false;
+        }
+        if (app.zoomMotion || !app.atRoundedImageSize() || std::abs(app.z - peak) > .00001)
+            return false;
+        wheel(-WHEEL_DELTA, -160);
+        finish();
+        if (!app.atRoundedImageSize() || std::abs(app.z / peak - 1 / 1.43) > .00001)
+            return false;
+        std::cout << "Fitted window " << edge.right - edge.left << "x" << edge.bottom - edge.top
+                  << ", mode " << int(mode) << ", local zoom and reverse PASS" << std::endl;
+        // A shortcut pressed partway through a large wheel burst must
+        // not continue growing toward the previous destination.
+        wheel(16 * WHEEL_DELTA);
+        app.stepZoom();
+        app.stepZoom();
+        float visible = app.z;
+        app.action(Minus);
+        app.stepZoom();
+        if (app.z >= visible || !app.atRoundedImageSize())
+            return false;
+        finish();
+        if (app.z >= visible || std::abs(app.z / peak - 1 / 1.43) > .00001 || !app.atRoundedImageSize())
+            return false;
+    }
+
+    // New input before frame six must cross the fit boundary without
+    // dropping a detent or carrying queued magnification into a reversal.
+    for (int turn : {0, 1}) {
+        app.turns = turn;
+        reset(turn ? 400 : 600, turn ? 600 : 400);
+        wheel(8 * WHEEL_DELTA);
+        app.stepZoom();
+        app.stepZoom();
+        wheel(WHEEL_DELTA, 80);
+        for (unsigned i = 2; i < App::transitionFrames; ++i)
+            app.stepZoom();
+        float cap = app.z, w = app.W, h = app.H;
+        if (!app.atRoundedImageSize() || !app.zoomMotion || !app.zoomMotion->local ||
+            (w != work.right - work.left && h != work.bottom - work.top))
+            return false;
+        finish();
+        if (app.W != w || app.H != h || std::abs(app.z / cap - 1.43f) > .00001f)
+            return false;
+        wheel(-WHEEL_DELTA, -120);
+        app.stepZoom();
+        wheel(-WHEEL_DELTA, 40);
+        for (unsigned i = 1; i < App::transitionFrames; ++i)
+            app.stepZoom();
+        if (!app.atRoundedImageSize() || !app.zoomMotion || app.zoomMotion->local ||
+            app.W != w || app.H != h || std::abs(app.z - cap) > .00001f)
+            return false;
+        finish();
+        if (!app.atRoundedImageSize() || app.W >= w || app.H >= h || std::abs(app.z / cap - 1 / 1.43) > .00001)
+            return false;
+        wheel(8 * WHEEL_DELTA);
+        app.stepZoom();
+        wheel(WHEEL_DELTA);
+        float visible = app.z;
+        wheel(-WHEEL_DELTA);
+        finish();
+        if (!app.atRoundedImageSize() || std::abs(app.z / visible - 1 / 1.43) > .00001)
+            return false;
+    }
+    app.turns = 0;
+    std::cout << "Rapid input across the fit boundary, landscape and portrait PASS" << std::endl;
+
+    // Reverse with two notches still in flight. Check the submitted
+    // window frames, including the very first frame in the new direction.
+    ShowWindow(win, SW_SHOWNOACTIVATE);
+    for (int sign : {1, -1}) {
+        reset(690, 460);
+        UpdateWindow(win);
+        for (int i = 0; i < 2; ++i) {
+            wheel(sign * WHEEL_DELTA);
+            app.stepZoom();
+        }
+        float visible = app.z;
+        wheel(-sign * WHEEL_DELTA);
+        for (unsigned i = 1; i <= App::transitionFrames; ++i) {
+            auto prev = app.z;
+            app.stepZoom();
+            double expected = 1 + ((sign > 0 ? 1 / 1.43 : 1.43) - 1) * zoomProgress[i];
+            if ((prev - app.z) * sign <= 0 || std::abs(app.z / visible - expected) > .00001 ||
+                app.fullPaint || !app.coversViewport(app.z, app.W, app.H, app.dx, app.dy))
+                return false;
+        }
+        if (app.zoomMotion || app.zoomOverlay)
+            return false;
+    }
+    std::cout << "Visible scale takeover in both directions, six cosine frames PASS" << std::endl;
+
+    // Exercise four step sizes, different interleavings and moving anchors
+    // without paying the drawing cost for every simulated frame.
+    ShowWindow(win, SW_HIDE);
+    int inputs = 0;
+    for (int step : {10, 25, 43, 50}) {
+        app.setWheelStep(step);
+        for (int k = 0; k < 8; ++k) {
+            reset(600 + k * 3, 400 + k * 2);
+            for (int i = 0; i < 32; ++i) {
+                int sign = (i % 4 < 2 ? 1 : -1) * (k % 2 ? 1 : -1);
+                wheel(sign * WHEEL_DELTA, i % 3);
+                ++inputs;
+                for (int frame = 0; frame <= k % 5; ++frame) {
+                    auto prev = app.z;
+                    app.stepZoom();
+                    if ((app.z - prev) * sign <= 0 || !app.coversViewport(app.z, app.W, app.H, app.dx, app.dy)) {
+                        std::cerr << "Wheel input " << inputs << " frame " << frame << " scale "
+                                  << prev << " -> " << app.z << std::endl;
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    std::cout << inputs << " interleaved wheel inputs, direction and coverage PASS" << std::endl;
+
+    app.setWheelStep(43);
+    // A 415x277 viewport shrinks to 291x193. Fitting by the shorter
+    // dimension alone leaves a 289.5px image and blocks both directions.
+    for (int sign : {1, -1}) {
+        reset(415, 277);
+        POINT p{128, 146};
+        ClientToScreen(win, &p);
+        app.zoomBy(-1, p);
+        finish();
+        app.action(Fit);
+        if (app.W != 291 || app.H != 193 || !responsive(sign))
+            return false;
+    }
+    // Hit the left edge before reaching the maximum window size.
+    reset(600, 400);
+    SetWindowPos(win, nullptr, work.left, cy - 200, 0, 0, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE);
+    app.zoomBy(1, POINT{work.left + 300, cy});
+    finish();
+    RECT outside{};
+    GetWindowRect(win, &outside);
+    if (outside.left != work.left || app.W != 858 || !app.atRoundedImageSize())
+        return false;
+    app.zoomBy(-1, POINT{work.left + 300, cy});
+    finish();
+    GetWindowRect(win, &outside);
+    if (outside.left < work.left || outside.top != cy - 200)
+        return false;
+    SetWindowPos(win, nullptr, cx - 300, cy - 200, 0, 0, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE);
+    if (app.W != 600 || !responsive(1) || app.W <= 600 || !responsive(-1))
+        return false;
+    std::cout << "Odd-sized refit and work-area edge PASS" << std::endl;
+
+    ShowWindow(win, SW_SHOWNOACTIVATE);
+    for (bool full : {true, false}) {
+        for (auto [fitted, steps] : {std::pair{false, -6}, {true, -6}, {false, 6}, {true, 6}}) {
+            reset(600, 400);
+            if (!fitted && !responsive(1))
+                return false;
+            float saved = app.z;
+            if (full)
+                app.action(Full);
+            else
+                ShowWindow(win, SW_MAXIMIZE);
+            wheel(steps * WHEEL_DELTA);
+            finish();
+            if (full)
+                app.action(Full);
+            else
+                ShowWindow(win, SW_RESTORE);
+            float restored = app.z;
+            bool smaller = responsive(-1), larger = responsive(1);
+            if (std::abs(restored - saved) > .00001f || !smaller || !larger) {
+                std::cerr << (full ? "Fullscreen" : "Maximized") << " fitted " << fitted << " steps " << steps << " scale "
+                          << saved << " -> " << restored << " zoom responses " << smaller << "," << larger
+                          << " viewport " << app.W << "x" << app.H << std::endl;
+                return false;
+            }
+        }
+    }
+    std::cout << "Wheel recovery after zooming in fullscreen and maximized windows PASS" << std::endl;
+    return true;
+}
+
+// Match zlib.adler32 over the reference BGRA frames without keeping a
+// second uncompressed animation on disk. Reduce before the sums overflow.
+static UINT frameChecksum(const Bytes &pixels) {
+    UINT a = 1, b = 0;
+    for (size_t start = 0; start < pixels.size(); start += 4096) {
+        auto end = std::min(start + 4096, pixels.size());
+        for (size_t i = start; i < end; ++i) {
+            a += pixels[i];
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
+    }
+    return (b << 16) | a;
+}
+
 int wmain(int argc, wchar_t **argv) {
+    // Keep every test HWND, including dialogs and native window-state tests,
+    // on a private, non-interactive desktop for the lifetime of this process.
+    // Never activate that desktop or fall back to the user's desktop.
+    auto desktopName = L"MyPicTest-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+    auto desktop = CreateDesktopW(desktopName.c_str(), nullptr, nullptr, 0,
+                                  DESKTOP_CREATEWINDOW | DESKTOP_CREATEMENU | DESKTOP_READOBJECTS |
+                                  DESKTOP_WRITEOBJECTS, nullptr);
+    if (!desktop || !SetThreadDesktop(desktop)) {
+        std::cerr << "Cannot isolate test desktop: " << GetLastError() << std::endl;
+        return 286;
+    }
     if (argc == 3 && wstring(argv[1]) == L"--design-check") {
         Apartment com;
-        if (!associationsTest())
-            return 80;
         auto files = isArchive(argv[2]) ? archiveImages(argv[2], {}) : folderImages(argv[2], {});
         if (files.empty())
             return 190;
@@ -851,6 +2141,17 @@ int wmain(int argc, wchar_t **argv) {
         Apartment com;
         return transparencyTest() ? 0 : 176;
     }
+    if (argc == 3 && wstring(argv[1]) == L"--gif-check") {
+        Apartment com;
+        auto animation = decode(argv[2], {});
+        std::ifstream expected(Path(argv[2]).replace_extension(L".bgra"), std::ios::binary);
+        for (auto &frame : animation->frames) {
+            Bytes pixels(frame.pixels.size());
+            if (!expected.read(reinterpret_cast<char *>(pixels.data()), pixels.size()) || frame.pixels != pixels)
+                return 301;
+        }
+        return expected.peek() == EOF ? 0 : 302;
+    }
     if (argc == 3 && wstring(argv[1]) == L"--cover-check") {
         Apartment com;
         auto start = std::chrono::steady_clock::now();
@@ -882,17 +2183,28 @@ int wmain(int argc, wchar_t **argv) {
             return 177;
         return diff / cover->size() < 3 ? 0 : 163;
     }
-    bool zoomTest = argc == 3 && (wstring(argv[1]) == L"--zoom-check" || wstring(argv[1]) == L"--zoom-check-hd");
+    bool largeStill = argc == 3 && wstring(argv[1]) == L"--large-still";
+    bool zoomTest = largeStill || (argc == 3 && (wstring(argv[1]) == L"--zoom-check" ||
+                                                 wstring(argv[1]) == L"--zoom-check-hd"));
+    bool playbackTest = argc == 3 && wstring(argv[1]) == L"--playback";
+    bool gifStreamTest = argc == 3 && wstring(argv[1]) == L"--gif-stream";
+    bool streamTest = gifStreamTest || (argc == 3 && wstring(argv[1]) == L"--webp-stream");
     bool rawWheel = argc == 3 && wstring(argv[1]) == L"--raw-wheel";
     bool rawModeTest = argc == 3 && wstring(argv[1]) == L"--raw-mode";
     bool preloadTest = argc == 3 && (wstring(argv[1]) == L"--preload-check" || wstring(argv[1]) == L"--preload-check-hd");
-    bool archiveError = argc == 3 && wstring(argv[1]) == L"--archive-error";
+    bool archiveLimit = argc == 3 && wstring(argv[1]) == L"--archive-limit";
+    bool archiveError = archiveLimit || (argc == 3 && wstring(argv[1]) == L"--archive-error");
     bool archiveTest = archiveError || (argc == 3 && wstring(argv[1]) == L"--archive-check");
-    if (!preloadTest && !rawWheel && !rawModeTest && !zoomTest && !archiveTest && argc != 2 &&
+    bool mixedTest = argc == 3 && wstring(argv[1]) == L"--mixed-folders";
+    bool perf = argc == 3 && wstring(argv[1]) == L"--benchmark";
+    if (!perf && !mixedTest && !preloadTest && !rawWheel && !rawModeTest && !zoomTest && !playbackTest &&
+        !streamTest && !archiveTest && argc != 2 &&
         !(argc == 3 && fs::is_regular_file(argv[1]) && fs::is_regular_file(argv[2])))
         return 1;
     if (wstring(argv[1]) == L"--focus-test" || wstring(argv[1]) == L"--window-state" ||
-        wstring(argv[1]) == L"--settings")
+        wstring(argv[1]) == L"--settings" || wstring(argv[1]) == L"--zoom-alignment" ||
+        wstring(argv[1]) == L"--small-drag" || wstring(argv[1]) == L"--wheel-bursts" ||
+        wstring(argv[1]) == L"--reading" || playbackTest || streamTest)
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     Apartment com;
     App app;
@@ -912,10 +2224,40 @@ int wmain(int argc, wchar_t **argv) {
     RECT client{};
     GetClientRect(hwnd, &client);
     SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(client.right, client.bottom));
+    if (perf) {
+        bool ok = benchmark(app, fs::absolute(argv[2]));
+        DestroyWindow(hwnd);
+        return ok ? 0 : 300;
+    }
+    if (wstring(argv[1]) == L"--wheel-bursts") {
+        bool ok = wheelBursts(app);
+        DestroyWindow(hwnd);
+        return ok ? 0 : 313;
+    }
+    if (wstring(argv[1]) == L"--small-drag") {
+        bool ok = smallWindowDrag(app);
+        DestroyWindow(hwnd);
+        return ok ? 0 : 312;
+    }
+    if (wstring(argv[1]) == L"--zoom-alignment") {
+        bool ok = zoomAlignment(app);
+        DestroyWindow(hwnd);
+        return ok ? 0 : 299;
+    }
     if (wstring(argv[1]) == L"--settings")
         return settingsTest(app) ? 0 : 214;
     if (preloadTest || zoomTest)
         app.rawMode = wstring(argv[1]).ends_with(L"-hd") ? RawMode::HighQuality : RawMode::Preview;
+    if (largeStill) {
+        bool ok = false;
+        try {
+            ok = largeStillCheck(app, argv[2]);
+        } catch (HRESULT hr) {
+            std::cerr << "Large still HRESULT " << std::hex << hr << std::endl;
+        }
+        DestroyWindow(hwnd);
+        return ok ? 0 : 317;
+    }
     if (zoomTest) {
         auto files = isArchive(argv[2]) ? archiveImages(argv[2], {}) : folderImages(argv[2], {});
         bool ok = !files.empty();
@@ -934,6 +2276,8 @@ int wmain(int argc, wchar_t **argv) {
         return ok ? 0 : 127;
     }
     if (wstring(argv[1]) == L"--window-state") {
+        if (!zoomTrailPixels() || !followEdgePixels())
+            return 284;
         MONITORINFO monitor{sizeof(monitor)};
         GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor);
         auto work = monitor.rcWork;
@@ -1070,6 +2414,41 @@ int wmain(int argc, wchar_t **argv) {
                 }
             }
         }
+        for (auto mode : {BorderFixed, BorderFollow}) {
+            App viewer;
+            HWND w = create(viewer);
+            viewer.readControls();
+            viewer.action(EscRestoreBorder);
+            viewer.action(mode);
+            SendMessage(w, WM_KEYDOWN, VK_ESCAPE, 0);
+            if (!IsWindow(w) || viewer.borderless() || !(GetWindowLongPtr(w, GWL_STYLE) & WS_CAPTION))
+                return 305;
+            SendMessage(w, WM_KEYDOWN, 'B', 0);
+            if (viewer.borderMode != mode)
+                return 306;
+            viewer.action(EscCloseWindow);
+            viewer.fullscreen();
+            SendMessage(w, WM_KEYDOWN, VK_ESCAPE, 0);
+            SendMessage(w, WM_KEYDOWN, VK_ESCAPE, 1LL << 30);
+            if (!IsWindow(w) || viewer.full || viewer.borderMode != mode)
+                return 307;
+            SendMessage(w, WM_KEYDOWN, VK_ESCAPE, 0);
+            if (IsWindow(w))
+                return 308;
+            App reopened;
+            auto restored = create(reopened);
+            reopened.readControls();
+            reopened.restoreWindowState(SW_SHOWNORMAL);
+            if (reopened.borderMode != mode || !reopened.selected(EscCloseWindow))
+                return 309;
+            SendMessage(restored, WM_KEYDOWN, 'B', 0);
+            if (!IsWindow(restored) || reopened.borderless())
+                return 310;
+            SendMessage(restored, WM_KEYDOWN, VK_ESCAPE, 0);
+            if (IsWindow(restored))
+                return 311;
+        }
+        std::cout << "Borderless Esc restore/close, fullscreen priority, repeat and saved mode PASS" << std::endl;
         for (bool maximize : {false, true}) {
             App original, restored;
             HWND first = create(original);
@@ -1099,16 +2478,20 @@ int wmain(int argc, wchar_t **argv) {
         ShowWindow(hwnd, SW_SHOW);
         ShowWindow(other, SW_SHOWNOACTIVATE);
         auto checkTop = [&] {
-            DwmFlush();
             RECT outer{}, inner{};
             GetWindowRect(hwnd, &outer);
             GetClientRect(hwnd, &inner);
-            HDC dc = GetWindowDC(hwnd);
-            auto pixel = GetPixel(dc, inner.right / 2, 6);
-            ReleaseDC(hwnd, dc);
+            auto original = std::move(app.g);
+            auto target = memoryCanvas(app);
+            app.paint();
+            WICRect sample{inner.right / 2, 6, 1, 1};
+            BYTE pixel[4]{};
+            check(target->CopyPixels(&sample, 4, 4, pixel));
+            app.g = std::move(original);
             BOOL rendered = FALSE;
             DwmGetWindowAttribute(hwnd, DWMWA_NCRENDERING_ENABLED, &rendered, sizeof(rendered));
-            return !rendered && inner.bottom == outer.bottom - outer.top && pixel == RGB(255, 255, 255);
+            return !rendered && inner.bottom == outer.bottom - outer.top &&
+                   pixel[0] == 255 && pixel[1] == 255 && pixel[2] == 255;
         };
         for (auto mode : {BorderFixed, BorderFollow}) {
             app.action(mode);
@@ -1152,16 +2535,37 @@ int wmain(int argc, wchar_t **argv) {
             AboutDialog about(hwnd, app.colors, job);
             auto dlg = CreateDialogParam(GetModuleHandle(nullptr), MAKEINTRESOURCE(IDD_ABOUT), hwnd,
                                          AboutDialog::proc, reinterpret_cast<LPARAM>(&about));
-            if (!dlg || IsWindowEnabled(GetDlgItem(dlg, IDOK)))
+            if (!dlg || !IsWindowEnabled(GetDlgItem(dlg, IDOK)) || about.checking || about.status != L"版本更新")
                 return 92;
+            RECT previous{};
+            for (int id : {IDC_RELEASES, IDC_GITEE_RELEASES, IDOK, IDCANCEL}) {
+                auto button = GetDlgItem(dlg, id);
+                RECT bounds{};
+                wchar_t label[32]{};
+                if (!button || !GetWindowRect(button, &bounds) || !GetWindowText(button, label, 32) ||
+                    (id != IDC_RELEASES && bounds.left <= previous.right) ||
+                    (id == IDC_RELEASES && wstring(label) != L"GitHub 发布页") ||
+                    (id == IDC_GITEE_RELEASES && wstring(label) != L"Gitee 发布页"))
+                    return 92;
+                previous = bounds;
+            }
+            // A worker from a previous dialog may finish after reopening.
+            // Even a ready reply must stay idle until the user clicks Check.
             reply.set_value(tag);
             SendMessage(dlg, WM_TIMER, 1, 0);
-            if (!IsWindowEnabled(GetDlgItem(dlg, IDOK)) || about.newer != (*tag == L'v') ||
+            if (!job.valid() || about.status != L"版本更新")
+                return 92;
+            SendDlgItemMessage(dlg, IDOK, BM_CLICK, 0, 0);
+            if (!about.checking || IsWindowEnabled(GetDlgItem(dlg, IDOK)) || about.status != L"正在检查更新…")
+                return 92;
+            SendMessage(dlg, WM_TIMER, 1, 0);
+            if (about.checking || job.valid() || !IsWindowEnabled(GetDlgItem(dlg, IDOK)) ||
+                about.newer != (*tag == L'v') ||
                 about.status != (!*tag ? L"无法检查更新" : about.newer ? L"发现新版本" : L"已是最新版本"))
                 return 93;
             DestroyWindow(dlg);
         }
-        std::cout << "About dialog and release states PASS" << std::endl;
+        std::cout << "About dialog, GitHub/Gitee buttons and manual update states PASS" << std::endl;
         if (!associationsTest())
             return 80;
         if (!edgeTest(app, client))
@@ -1234,10 +2638,573 @@ int wmain(int argc, wchar_t **argv) {
                 DispatchMessage(&m);
             if (GetTickCount64() > deadline)
                 return false;
-            Sleep(5);
+            if (app.transitionActive())
+                app.waitTransitionFrame();
+            else
+                Sleep(5);
         }
         return true;
     };
+    if (streamTest) {
+        app.preferences.clear();
+        app.preload = false;
+        app.files = {ImageFile(argv[2])};
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        auto fail = [&](int line) {
+            std::cerr << "Stream failure at " << line << ", frame " << app.frame << std::endl;
+            return 316;
+        };
+        app.request();
+        if (!wait([&] { return !app.loading; }) || !app.animated() || !app.pic->stream)
+            return fail(__LINE__);
+        const auto &img = *app.pic;
+        UINT count = UINT(img.frames.size());
+        size_t frameSize = size_t(img.width) * img.height * 4, maxResident = 0;
+        auto at = [&](UINT i) { return wait([&] { return !app.playback.waiting && app.frame == i; }); };
+        app.seekFrame(0);
+        std::cout << img.width << "x" << img.height << ", " << count << " frames, expanded bytes "
+                  << img.size() << std::endl;
+        // Compare with sequential Pillow (GIF) or libwebp output, including
+        // blends and disposals, without retaining a second full animation.
+        int time = 0;
+        std::vector<UINT> samples;
+        std::map<uintptr_t, UINT> buffers;
+        size_t warmCommit = 0;
+        {
+            std::ifstream reference;
+            Bytes bytes;
+            std::unique_ptr<WebPAnimDecoder, decltype(&WebPAnimDecoderDelete)> decoder(nullptr, WebPAnimDecoderDelete);
+            if (gifStreamTest) {
+                reference.open(Path(argv[2]).replace_extension(L".ref"));
+                if (!reference)
+                    return fail(__LINE__);
+            } else {
+                std::ifstream input(Path(argv[2]), std::ios::binary | std::ios::ate);
+                auto n = input.tellg();
+                if (n <= 0 || n > std::streamoff(512ull << 20))
+                    return fail(__LINE__);
+                bytes.resize(static_cast<size_t>(n));
+                input.seekg(0);
+                if (!input.read(reinterpret_cast<char *>(bytes.data()), n))
+                    return fail(__LINE__);
+                WebPData data{bytes.data(), bytes.size()};
+                WebPAnimDecoderOptions options{};
+                if (!WebPAnimDecoderOptionsInit(&options))
+                    return fail(__LINE__);
+                options.color_mode = MODE_bgrA;
+                decoder.reset(WebPAnimDecoderNew(&data, &options));
+                if (!decoder)
+                    return fail(__LINE__);
+            }
+            for (UINT i = 0; i < count; ++i) {
+                if (i)
+                    app.action(NextFrame);
+                if (!at(i) || !app.paused || img.frames[i].pixels.size() != frameSize)
+                    return fail(__LINE__);
+                const auto &current = img.frames[i];
+                samples.push_back(frameChecksum(current.pixels));
+                if (gifStreamTest) {
+                    UINT delay, checksum;
+                    if (!(reference >> delay >> checksum) || current.delay != delay || samples.back() != checksum)
+                        return fail(__LINE__);
+                    time += delay;
+                    // Catch memory retained inside WIC as well as the viewer's
+                    // own cache. Sample private commit after the cache is warm.
+                    if (i == count / 3 || i + 1 == count) {
+                        PROCESS_MEMORY_COUNTERS mem{};
+                        if (!GetProcessMemoryInfo(GetCurrentProcess(), &mem, sizeof(mem)))
+                            return fail(__LINE__);
+                        if (i == count / 3)
+                            warmCommit = mem.PeakPagefileUsage;
+                        else
+                            std::cout << "GIF peak commit growth in bytes "
+                                      << mem.PeakPagefileUsage - warmCommit << std::endl;
+                    }
+                } else {
+                    BYTE *pixels = nullptr;
+                    int previous = time;
+                    if (!WebPAnimDecoderGetNext(decoder.get(), &pixels, &time) ||
+                        current.delay != UINT(std::max(10, time - previous)) ||
+                        std::memcmp(pixels, current.pixels.data(), frameSize) != 0)
+                        return fail(__LINE__);
+                }
+                size_t resident = 0;
+                for (const auto &f : img.frames)
+                    resident += f.pixels.capacity();
+                ++buffers[uintptr_t(img.frames[i].pixels.data())];
+                maxResident = std::max(maxResident, resident);
+                if (resident > frameSize * 9)
+                    return fail(__LINE__);
+            }
+            if ((decoder && WebPAnimDecoderHasMoreFrames(decoder.get())) ||
+                (gifStreamTest && (reference >> std::ws).peek() != EOF))
+                return fail(__LINE__);
+        }
+        std::cout << "All " << count << " frames match, " << time << " ms, max retained frame bytes "
+                  << maxResident << ", " << buffers.size() << " pixel buffers used" << std::endl;
+        if (buffers.size() > 9)
+            return fail(__LINE__);
+        auto bar = app.playbackBar();
+        auto point = [&](float part) {
+            return MAKELPARAM(std::lround((bar.start() + (bar.end() - bar.start()) * part) * app.dpi),
+                              std::lround((bar.seek.top + 10) * app.dpi));
+        };
+        SendMessage(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, point(.25f));
+        for (int i = 1; i <= 40; ++i)
+            SendMessage(hwnd, WM_MOUSEMOVE, MK_LBUTTON, point((i % 11) / 10.f));
+        SendMessage(hwnd, WM_LBUTTONUP, 0, point(1.01f));
+        if (!at(count - 1) || !app.paused || app.playback.seeking)
+            return fail(__LINE__);
+        for (UINT i : {0u, count / 3, count - 1, 1u, count / 2, 0u}) {
+            app.seekFrame(count - 2);
+            app.seekFrame(i);
+            if (!at(i))
+                return fail(__LINE__);
+            if (frameChecksum(img.frames[i].pixels) != samples[i])
+                return fail(__LINE__);
+        }
+        app.action(PreviousFrame);
+        if (!at(count - 1))
+            return fail(__LINE__);
+        app.action(NextFrame);
+        if (!at(0))
+            return fail(__LINE__);
+        // Wait through a complete normal-speed loop for short test clips.
+        if (time > 0 && time <= 20000) {
+            UpdateWindow(hwnd);
+            auto start = GetTickCount64();
+            app.action(Pause);
+            // Observe every dispatch instead of sampling after each batch of
+            // messages. Record frame changes and actual offscreen paints separately.
+            UINT seen = 0, painted = 0, last = 0, lastPaint = 0;
+            do {
+                if (app.paused || GetTickCount64() - start > 30000)
+                    return fail(__LINE__);
+                MSG msg{};
+                if (!PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    MsgWaitForMultipleObjectsEx(0, nullptr, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                    continue;
+                }
+                DispatchMessage(&msg);
+                if (app.frame != last) {
+                    ++seen;
+                    if (app.frame != (last + 1) % count)
+                        std::cout << "Skipped " << last << " -> " << app.frame << " at "
+                                  << GetTickCount64() - start << " ms" << std::endl;
+                    last = app.frame;
+                }
+                if (msg.hwnd == hwnd && msg.message == WM_PAINT && lastPaint != app.frame && app.g.bitmap) {
+                    ++painted;
+                    if (app.frame < lastPaint)
+                        break;
+                    lastPaint = app.frame;
+                }
+            } while (true);
+            app.action(Pause);
+            std::cout << "Normal loop " << GetTickCount64() - start << " ms, " << seen
+                      << " frame changes, " << painted << " offscreen paints" << std::endl;
+        }
+        app.action(RateLast);
+        app.action(Pause);
+        UINT current = app.frame;
+        if (!wait([&] { return app.frame != current; }))
+            return fail(__LINE__);
+        app.seekFrame(count - 1);
+        app.files.emplace_back(L"artwork/viewer.png");
+        app.action(Next);
+        if (!wait([&] { return !app.loading; }) || !app.pic || app.pic->stream || app.animated() ||
+            app.frame || app.playback.waiting || app.playback.decoding)
+            return fail(__LINE__);
+        PROCESS_MEMORY_COUNTERS counters{};
+        GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters));
+        std::cout << "Seek, loop, 4x and navigation PASS, test peak working set "
+                  << counters.PeakWorkingSetSize / 1024 << " KiB" << std::endl;
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (playbackTest) {
+        // animation_check.py supplies two five-frame animations and a still.
+        app.preferences.clear();
+        app.includeSubfolders = false;
+        app.action(BorderOff);
+        SetWindowPos(hwnd, nullptr, 0, 0, LONG(600 * app.dpi), LONG(440 * app.dpi),
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        app.open(argv[2]);
+        auto fail = [&](int line) {
+            std::cerr << "Playback failure at " << line << ", image " << app.index << ", frame "
+                      << app.frame << ", paused " << app.paused << ", speed " << app.playback.rate << std::endl;
+            return 315;
+        };
+        auto ready = [&](size_t i) {
+            return wait([&] { return !app.loading && app.pic && app.displayedIndex == i && app.files.size() == 3; });
+        };
+        auto key = [&](WPARAM k) { SendMessage(hwnd, WM_KEYDOWN, k, 0); };
+        auto mouse = [&](UINT message, float x, float y) {
+            SendMessage(hwnd, message, message == WM_LBUTTONDOWN ? MK_LBUTTON : 0,
+                        MAKELPARAM(std::lround(x * app.dpi), std::lround(y * app.dpi)));
+        };
+        auto click = [&](D2D1_RECT_F r, bool twice = false) {
+            float x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
+            mouse(WM_MOUSEMOVE, x, y);
+            mouse(twice ? WM_LBUTTONDBLCLK : WM_LBUTTONDOWN, x, y);
+            mouse(WM_LBUTTONUP, x, y);
+        };
+        for (int width : {68, 130, 176, 256, 355, 448, 700}) {
+            PlaybackBar compact(float(width), 200, true);
+            if (compact.hit((compact.toggle.left + compact.toggle.right) / 2, 170) != PlaybackBar::Toggle ||
+                compact.panel.left < 6 || compact.panel.right > width - 6 ||
+                (compact.seek.right && (compact.end() <= compact.start() ||
+                    compact.frameAt(compact.start(), 10000) != 0 || compact.frameAt(compact.end(), 10000) != 9999)))
+                return fail(__LINE__);
+        }
+        for (size_t index : {0u, 1u}) {
+            if (!ready(index) || app.pic->frames.size() != 5 || !app.showPlayback() || app.paused ||
+                !wait([&] { return app.frame > 0; }))
+                return fail(__LINE__);
+            auto bar = app.playbackBar();
+            if (!bar.counter.right || app.bottom() / app.dpi > bar.panel.top ||
+                bar.panel.bottom > app.infoTop() / app.dpi)
+                return fail(__LINE__);
+            ActionsMenu menu(app.colors, GetDpiForWindow(hwnd));
+            app.populateMenu(menu);
+            if (!menuTest(app, menu))
+                return fail(__LINE__);
+            click(bar.toggle);
+            UINT frozen = app.frame;
+            SendMessage(hwnd, WM_TIMER, 1, 0);
+            if (!app.paused || app.frame != frozen)
+                return fail(__LINE__);
+            float y = (bar.seek.top + bar.seek.bottom) / 2;
+            mouse(WM_LBUTTONDOWN, bar.start(), y);
+            if (!app.playback.seeking || app.frame || app.drag || GetCapture() != hwnd)
+                return fail(__LINE__);
+            mouse(WM_MOUSEMOVE, bar.end() + 70, y - 80);
+            if (app.frame != 4)
+                return fail(__LINE__);
+            mouse(WM_LBUTTONUP, bar.end(), y);
+            if (app.playback.seeking || GetCapture() == hwnd || !app.paused)
+                return fail(__LINE__);
+            click(bar.forward);
+            if (app.frame != 0 || !app.paused)
+                return fail(__LINE__);
+            key(VK_OEM_COMMA);
+            if (app.frame != 4)
+                return fail(__LINE__);
+            click(bar.back, true);
+            if (app.frame != 3 || app.full)
+                return fail(__LINE__);
+
+            // Read back the actual bitmap after stepping and the two halves of the progress bar.
+            auto target = memoryCanvas(app);
+            app.g.initUi();
+            auto pixel = [&](float x, float y) {
+                WICRect r{int(x), int(y), 1, 1};
+                UINT color = 0;
+                check(target->CopyPixels(&r, 4, 4, reinterpret_cast<BYTE *>(&color)));
+                return color & 0xffffffu;
+            };
+            app.paint();
+            key(VK_OEM_PERIOD);
+            key(VK_OEM_PERIOD);
+            app.paint();
+            if (app.frame || pixel(app.W / 2, app.bottom() / 2) != 0xdc3020)
+                return fail(__LINE__);
+            click(bar.seek);
+            app.paint();
+            auto track = [&](float fraction) {
+                return pixel((bar.start() + fraction * (bar.end() - bar.start())) * app.dpi, y * app.dpi);
+            };
+            if (app.frame != 2 || pixel(app.W / 2, app.bottom() / 2) != 0x2244cc ||
+                track(.25f) != app.colors.accent || track(.75f) != app.colors.muted)
+                return fail(__LINE__);
+            app.g = Graphics{};
+            for (int i = 0; i < int(std::size(Playback::rates)); ++i) {
+                app.action(Action(RateFirst + i));
+                if (!app.paused || app.frame != 2 || app.playback.rate != i)
+                    return fail(__LINE__);
+            }
+            using namespace std::chrono;
+            key(VK_OEM_5);
+            key(VK_OEM_4);
+            if (app.playback.duration(120) != milliseconds(160))
+                return fail(__LINE__);
+            key(VK_OEM_6);
+            if (app.playback.duration(120) != milliseconds(120))
+                return fail(__LINE__);
+            Playback clock;
+            clock.rate = int(std::size(Playback::rates)) - 1;
+            auto now = Playback::Clock::now();
+            clock.due = now;
+            if (clock.advance(*app.pic, 0, now + milliseconds(49)) != 2 ||
+                clock.due != now + milliseconds(80))
+                return fail(__LINE__);
+            key(VK_SPACE);
+            if (app.paused || !wait([&] { return app.frame != 2; }))
+                return fail(__LINE__);
+            app.action(RateFirst);
+            click(bar.forward);
+            if (!app.paused || app.playback.rate != 0)
+                return fail(__LINE__);
+            app.action(InfoOff);
+            if (app.playbackBar().panel.bottom > app.button(0).top)
+                return fail(__LINE__);
+            app.action(InfoAll);
+            for (auto mode : {BorderFixed, BorderFollow, Full}) {
+                app.action(mode);
+                bar = app.playbackBar();
+                if (!app.imageOnly() || app.showPlayback())
+                    return fail(__LINE__);
+                click(bar.forward);
+                if (!app.showPlayback() || app.drag || !app.paused)
+                    return fail(__LINE__);
+                mouse(WM_LBUTTONDOWN, bar.end(), bar.seek.top + 10);
+                if (app.frame != 4 || !app.playback.seeking)
+                    return fail(__LINE__);
+                ReleaseCapture();
+                mouse(WM_MOUSEMOVE, 100, 100);
+                if (app.playback.seeking || app.showPlayback())
+                    return fail(__LINE__);
+            }
+            app.action(Full);
+            app.action(BorderOff);
+            bar = app.playbackBar();
+            mouse(WM_LBUTTONDOWN, bar.start(), bar.seek.top + 10);
+            app.action(Next);
+            if (app.playback.seeking || GetCapture() == hwnd || !ready(index + 1) ||
+                app.paused || app.playback.rate != 0)
+                return fail(__LINE__);
+            if (app.animated())
+                key(VK_OEM_5);
+        }
+        key(VK_SPACE);
+        key(VK_OEM_PERIOD);
+        if (app.animated() || app.showPlayback() || app.bottom() != app.infoTop() || app.paused || app.frame)
+            return fail(__LINE__);
+        DestroyWindow(hwnd);
+        std::cout << "GIF/WebP playback, step, seek, rate, actual frame pixels and overlay modes PASS" << std::endl;
+        return 0;
+    }
+    if (wstring(argv[1]) == L"--reading") {
+        using Mode = App::ReadingMode;
+        auto folder = app.preferences.parent_path() / (L"reading-" + std::to_wstring(GetCurrentProcessId()));
+        if (!fs::create_directory(folder))
+            return 314;
+        constexpr SIZE sizes[] = {{240, 1920}, {1920, 240}, {300, 600}, {600, 300}, {300, 601}, {601, 300}};
+        auto file = [&](int i) { return folder / (std::to_wstring(i) + L".svg"); };
+        for (int i = 0; i < int(std::size(sizes)); ++i) {
+            std::ofstream svg(file(i));
+            svg << "<svg xmlns='http://www.w3.org/2000/svg' width='" << sizes[i].cx << "' height='" << sizes[i].cy
+                << "'><rect width='100%' height='100%' fill='white'/><rect width='40' height='40' fill='red'/></svg>";
+        }
+        app.preferences.clear();
+        app.includeSubfolders = false;
+        app.windowFollowsZoom = true;
+        app.zoomWithCtrl = true;
+        app.setWheelStep(25, false);
+        app.preload = true;
+        app.action(BorderOff);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        auto fail = [&](int line) {
+            std::cerr << "Reading failure at " << line << ", image " << app.index << ", view "
+                      << app.W << "x" << app.bottom() << ", z=" << app.z << ", offsets "
+                      << app.dx << "," << app.dy << std::endl;
+            return false;
+        };
+        auto loadedAt = [&](size_t pos, Mode mode) {
+            return wait([&] { return !app.loading && app.pic && app.displayedIndex == pos &&
+                                     app.index == pos && app.files.size() == std::size(sizes); }) &&
+                   app.reading.mode == mode && app.fit == (mode == Mode::Normal);
+        };
+        auto key = [&](int vk) { SendMessage(hwnd, WM_KEYDOWN, vk, 0); };
+        auto wheel = [&](int flags, int delta) {
+            POINT p{LONG(app.W / 3), LONG(app.bottom() / 3)};
+            ClientToScreen(hwnd, &p);
+            SendMessage(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(flags, WORD(delta)), MAKELPARAM(p.x, p.y));
+        };
+        auto top = [&] { return std::abs(app.iw() * app.z - app.W) < .01f &&
+                                std::abs(app.bottom() / 2 + app.dy - app.ih() * app.z / 2) < .01f; };
+        auto left = [&] { return std::abs(app.ih() * app.z - app.bottom()) < .01f &&
+                                 std::abs(app.W / 2 + app.dx - app.iw() * app.z / 2) < .01f; };
+        auto exercise = [&] {
+            app.open(folder);
+            if (!loadedAt(0, Mode::Tall) || !top() || !wait([&] { return app.tile && app.g.detail; }))
+                return fail(__LINE__);
+            if (app.tile->area.y != 0 || app.tile->area.h >= app.pic->sourceHeight())
+                return fail(__LINE__);
+            key(VK_DOWN);
+            float progress = app.reading.y;
+            if (progress <= 0 || progress >= 1)
+                return fail(__LINE__);
+            SetWindowPos(hwnd, nullptr, 0, 0, 930, 710, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
+            key(VK_F11);
+            if (!app.full || std::abs(app.iw() * app.z - app.W) > .01f ||
+                std::abs(app.dy / (app.ih() * app.z - app.bottom()) - (.5f - progress)) > .00001f)
+                return fail(__LINE__);
+            key(VK_ESCAPE);
+            key(VK_END); // File navigation remains available.
+            if (!loadedAt(5, Mode::Wide) || !left())
+                return fail(__LINE__);
+            key(VK_HOME);
+            if (!loadedAt(0, Mode::Tall) || !top())
+                return fail(__LINE__);
+            for (int i = 0; i < 150; ++i)
+                key(VK_DOWN);
+            wheel(MK_SHIFT, -120);
+            if (app.index != 0 || app.reading.y != 1 || !wait([&] { return app.tile && app.g.detail &&
+                app.tile->area.y + app.tile->area.h == app.pic->sourceHeight(); }))
+                return fail(__LINE__);
+            key('0');
+            if (app.reading || !app.fit || std::abs(app.ih() * app.z - app.bottom()) > .01f)
+                return fail(__LINE__);
+            key('W');
+            if (!top() || app.reading.mode != Mode::Tall)
+                return fail(__LINE__);
+            key('R');
+            if (app.reading.mode != Mode::Wide || !left())
+                return fail(__LINE__);
+            key('L');
+            if (app.reading.mode != Mode::Tall || !top())
+                return fail(__LINE__);
+            app.pic->orientation = 6;
+            bool rotated = app.readingMode() == Mode::Wide;
+            app.pic->orientation = 1;
+            if (!rotated)
+                return fail(__LINE__);
+            std::cout << "Tall reading, edge detail, resize, fullscreen, rotation and reset PASS" << std::endl;
+            wheel(0, -120);
+            if (!loadedAt(1, Mode::Wide) || !left())
+                return fail(__LINE__);
+            for (auto mode : {BorderOff, BorderFixed, BorderFollow}) {
+                app.action(mode);
+                key('H');
+                if (!left())
+                    return fail(__LINE__);
+                auto width = app.W, height = app.H, scale = app.z, x = app.dx;
+                SendMessage(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(320, 160));
+                SendMessage(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(200, 160));
+                SendMessage(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(200, 160));
+                if (std::abs(app.dx - x + 120) > .01f || app.dy != 0)
+                    return fail(__LINE__);
+                for (int i = 0; i < 150; ++i)
+                    key(VK_RIGHT);
+                wheel(MK_SHIFT, -120);
+                if (app.reading.x != 1 || app.index != 1 || app.loading)
+                    return fail(__LINE__);
+                key(VK_LEFT);
+                if (app.reading.x >= 1 || app.index != 1)
+                    return fail(__LINE__);
+                wheel(MK_CONTROL, 120);
+                if (!wait([&] { return !app.zoomMotion; }) || std::abs(app.z / scale - 1.25f) > .00001f ||
+                    !app.reading || app.W != width || app.H != height)
+                    return fail(__LINE__);
+            }
+            key('0');
+            key('H');
+            if (!left() || app.iw() * app.z <= app.W)
+                return fail(__LINE__);
+            app.zoomWithCtrl = false;
+            auto before = app.z;
+            wheel(0, 120);
+            if (!wait([&] { return !app.zoomMotion; }) || app.z <= before || app.index != 1)
+                return fail(__LINE__);
+            wheel(MK_CONTROL, -120);
+            if (!loadedAt(2, Mode::Normal))
+                return fail(__LINE__);
+            key(VK_RIGHT);
+            if (!loadedAt(3, Mode::Normal))
+                return fail(__LINE__);
+            key(VK_NEXT);
+            if (!loadedAt(4, Mode::Tall) || !top())
+                return fail(__LINE__);
+            key(VK_NEXT);
+            if (!loadedAt(5, Mode::Wide) || !left())
+                return fail(__LINE__);
+            std::cout << "Wide reading, dragging, both wheel mappings and strict 1:2 / 2:1 thresholds PASS" << std::endl;
+            return true;
+        };
+        bool ok = exercise();
+        DestroyWindow(hwnd);
+        for (int i = 0; i < int(std::size(sizes)); ++i)
+            fs::remove(file(i));
+        fs::remove(folder);
+        return ok ? 0 : 314;
+    }
+    if (mixedTest) {
+        Path root = fs::absolute(argv[2]);
+        if (auto tar = root / "book.tar.gz"; fs::is_regular_file(tar)) {
+            auto cache = std::make_shared<PackedTarCache>();
+            auto members = archiveImages(tar, {}, 2, cache);
+            if (members.size() != 3 || cache->load() || !archiveData(members[0], {}, false))
+                return 287;
+            auto opened = cache->load();
+            if (!opened || !archiveData(members[1], {}, true) || cache->load() != opened)
+                return 288;
+            std::stop_source cancelled;
+            cancelled.request_stop();
+            try {
+                archiveImages(tar, cancelled.get_token());
+                return 289;
+            } catch (HRESULT hr) {
+                if (hr != E_ABORT)
+                    return 290;
+            }
+        }
+        app.preferences.clear();
+        app.includeSubfolders = true;
+        app.includeArchives = app.allDepths = false;
+        app.subfolderDepth = 1;
+        auto at = [&](size_t count, size_t pos) {
+            return wait([&] { return !app.loading && !app.rescanning && app.pic &&
+                                     app.files.size() == count && app.index == pos; });
+        };
+        app.open(root);
+        if (!at(1, 0))
+            return 240;
+        app.action(ToggleArchives);
+        if (!at(2, 0) || app.files[1].path != L"cover.png")
+            return 241;
+        app.action(Next);
+        if (!at(2, 1) || !app.currentArchive())
+            return 242;
+        app.setSubfolderDepth(2);
+        if (!at(4, 1) || app.files[2].path != Path(L"album/2.png") ||
+            app.files[3].diskPath() != root / "sub/book.cbz")
+            return 243;
+        app.action(Next);
+        if (!at(4, 2))
+            return 244;
+        app.action(Refresh);
+        if (!at(4, 2) || app.browseRoot != root || app.browsingArchive)
+            return 245;
+        wchar_t caption[1024]{};
+        GetWindowText(hwnd, caption, int(std::size(caption)));
+        if (wstring(caption).find(L"album\\2.png") == wstring::npos)
+            return 246;
+        auto dc = GetDC(hwnd);
+        Path deep = L"C:\\" + wstring(150, L'A') + L"\\album\\2.png";
+        auto shortPath = App::captionPath(dc, deep, 180);
+        ReleaseDC(hwnd, dc);
+        if (!shortPath.ends_with(L"album\\2.png") || shortPath.find(L'…') == wstring::npos)
+            return 247;
+        app.action(DepthAll);
+        if (!at(7, 2) || app.files[3].path != Path(L"album/deep/3.png"))
+            return 248;
+        for (size_t pos = 3; pos <= 5; ++pos) {
+            app.action(Next);
+            if (!at(7, pos))
+                return 250;
+        }
+        app.action(Refresh);
+        if (!at(7, 5) || app.files[5].diskPath() != root / "sub/book.cbz")
+            return 251;
+        app.action(ToggleArchives);
+        if (!at(1, 0) || app.currentArchive())
+            return 249;
+        DestroyWindow(hwnd);
+        std::cout << "Mixed archives, depth, navigation, refresh and caption PASS\n";
+        return 0;
+    }
     if (wstring(argv[1]) == L"--folders") {
         auto folder = app.preferences.parent_path() / (L"folders-" + std::to_wstring(GetCurrentProcessId()));
         if (!fs::create_directory(folder))
@@ -1251,7 +3218,7 @@ int wmain(int argc, wchar_t **argv) {
                                       folder / "10/d.png"};
         for (auto &p : files) {
             fs::create_directories(p.parent_path());
-            fs::copy_file(L"test/smoke/10.png", p);
+            fs::copy_file(L"artwork/screenshot.png", p);
         }
         std::stop_source canceled;
         canceled.request_stop();
@@ -1272,6 +3239,13 @@ int wmain(int argc, wchar_t **argv) {
         if (!check(4, 1, 1) || !wait([&] { return app.loader.hasPreview(app.files[2], app.previewBounds()); }))
             return 219;
         auto hits = app.loader.cacheHits.load();
+        auto equalFit = app.previewBounds();
+        if (double(equalFit.cx) / app.pic->displayWidth() <= double(equalFit.cy) / app.pic->displayHeight())
+            ++equalFit.cy;
+        else
+            ++equalFit.cx;
+        if (!app.loader.hasPreview(app.files[2], equalFit) || app.loader.hasPreview(app.files[2], {32, 32}))
+            return 303;
         app.action(Next);
         if (!check(4, 2, 2) || app.loader.cacheHits == hits)
             return 220;
@@ -1303,6 +3277,13 @@ int wmain(int argc, wchar_t **argv) {
         if (!check(6, 1, 1))
             return 227;
         std::cout << "Natural order, depth, live scan, refresh, cancellation, prefetch and slideshow PASS\n";
+        app.action(Fit);
+        auto clickPoint = MAKELPARAM(int(app.W / 2), int(app.bottom() / 2));
+        SendMessage(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, clickPoint);
+        SendMessage(hwnd, WM_MOUSEMOVE, MK_LBUTTON, clickPoint);
+        SendMessage(hwnd, WM_LBUTTONUP, 0, clickPoint);
+        if (!app.fit || app.drag)
+            return 304;
         auto bounds = [&] {
             RECT r{};
             GetWindowRect(hwnd, &r);
@@ -1313,6 +3294,45 @@ int wmain(int argc, wchar_t **argv) {
         app.setWheelStep(25);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         UpdateWindow(hwnd);
+        using FrameClock = std::chrono::steady_clock;
+        struct ZoomProbe {
+            FrameClock::time_point last;
+            std::vector<double> intervals;
+            int sizes = 0;
+            bool move = false;
+            int paints = 0, stale = 0;
+            bool inspect = false;
+        } probe;
+        auto observe = +[](HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) -> LRESULT {
+            auto &state = *reinterpret_cast<ZoomProbe *>(data);
+            auto &viewer = *reinterpret_cast<App *>(GetWindowLongPtr(window, GWLP_USERDATA));
+            if (msg == zoomLayerSubmitted || (msg == WM_SIZE && !viewer.zoomLayered)) {
+                ++state.sizes;
+                if (state.inspect) {
+                    auto result = msg == zoomLayerSubmitted ? 0 : DefSubclassProc(window, msg, wp, lp);
+                    auto now = FrameClock::now();
+                    state.intervals.push_back(std::chrono::duration<double, std::milli>(now - state.last).count());
+                    state.last = now;
+                    if (msg == WM_SIZE)
+                        UpdateWindow(window);
+                    bool current = msg == zoomLayerSubmitted ? zoomLayerMatches(window, lp) :
+                                   viewer.g.width == LOWORD(lp) && viewer.g.height == HIWORD(lp);
+                    if (!current || viewer.fullPaint)
+                        ++state.stale;
+                    return result;
+                }
+            }
+            if (msg == WM_PAINT)
+                ++state.paints;
+            if (msg == WM_NCLBUTTONDOWN && wp == HTCAPTION) {
+                state.move = true;
+                return 0; // Intercept the native modal move loop during the test.
+            }
+            return DefSubclassProc(window, msg, wp, lp);
+        };
+        if (!SetWindowSubclass(hwnd, observe, 1, DWORD_PTR(&probe)))
+            return 252;
+        auto settled = [&] { return wait([&] { return !app.zoomMotion && !app.fullPaint; }); };
         for (auto mode : {BorderOff, BorderFixed, BorderFollow}) {
             app.action(mode);
             app.action(Fit);
@@ -1323,32 +3343,390 @@ int wmain(int argc, wchar_t **argv) {
                 SendMessage(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, WORD(delta)), MAKELPARAM(center.x, center.y));
             };
             auto originalZoom = app.z;
+            UpdateWindow(hwnd);
+            auto started = FrameClock::now();
+            probe.paints = probe.sizes = probe.stale = 0;
+            probe.intervals.clear();
+            probe.last = FrameClock::now();
+            probe.inspect = true;
             wheel(-120);
+            if (!settled() || probe.sizes != App::transitionFrames)
+                return 253;
+            probe.inspect = false;
+            std::cout << "Resize completion intervals (ms):";
+            for (double ms : probe.intervals)
+                std::cout << ' ' << std::round(ms * 10) / 10;
+            std::cout << std::endl;
+            std::cout << "Old-size targets during resize: " << probe.stale << std::endl;
+            if (probe.stale)
+                return 285;
+            std::cout << "Zoom resize frames: " << probe.sizes << ", paints: " << probe.paints
+                      << ", elapsed ms: " << std::chrono::duration<double, std::milli>(probe.last - started).count()
+                      << std::endl;
             auto smaller = bounds();
             if (smaller.right - smaller.left >= start.right - start.left ||
                 smaller.bottom - smaller.top >= start.bottom - start.top ||
                 std::abs(app.z / originalZoom - .8f) > .0001f || app.index != 1)
                 return 228;
+            auto resizeCorner = [&](RECT proposed) {
+                SendMessage(hwnd, WM_ENTERSIZEMOVE, 0, 0);
+                SendMessage(hwnd, WM_SIZING, WMSZ_BOTTOMRIGHT, LPARAM(&proposed));
+                SetWindowPos(hwnd, nullptr, proposed.left, proposed.top, proposed.right - proposed.left,
+                             proposed.bottom - proposed.top, SWP_NOACTIVATE | SWP_NOZORDER);
+                SendMessage(hwnd, WM_EXITSIZEMOVE, 0, 0);
+            };
+            auto relativeScale = [&] { return app.z / app.fitScale(); };
+            auto beforeDrag = relativeScale();
+            // A burst past the minimum must still use all six cosine samples.
+            float beforeMinimum = app.z;
+            wheel(-120 * 14);
+            if (!app.zoomMotion)
+                return 280;
+            float floor = app.zoomMotion->target;
+            for (unsigned i = 1; i <= App::transitionFrames; ++i) {
+                if (!app.zoomMotion)
+                    return 280;
+                if (i == 3)
+                    wheel(-10); // Already aiming at the minimum. Do not restart.
+                app.stepZoom();
+                if (std::abs(app.z - (beforeMinimum + (floor - beforeMinimum) * zoomProgress[i])) > .00001)
+                    return 280;
+            }
+            auto minimum = app.minWindowSize();
+            auto atMin = bounds();
+            auto w = atMin.right - atMin.left, h = atMin.bottom - atMin.top;
+            if (app.zoomMotion || app.z != floor || floor >= beforeMinimum ||
+                (w != minimum.x && h != minimum.y) || relativeScale() < .95f)
+                return 280;
+            probe.sizes = 0;
+            wheel(-120);
+            wheel(-10);
+            SendMessage(hwnd, WM_KEYDOWN, VK_SUBTRACT, 0);
+            app.action(Minus);
+            auto blocked = bounds();
+            if (app.zoomMotion || probe.sizes || app.z != floor || !EqualRect(&blocked, &atMin))
+                return 280;
+            std::cout << "Minimum " << w << "x" << h << " at " << floor << ", extra zoom-out blocked" << std::endl;
+            auto beforeFull = app.z;
+            auto fillsViewport = [&] {
+                UpdateWindow(hwnd);
+                auto image = app.displayedView();
+                auto a = image.transform.TransformPoint(Point2F(0, 0));
+                auto b = image.transform.TransformPoint(Point2F(float(app.pic->sourceWidth()), float(app.pic->sourceHeight())));
+                float w = std::abs(b.x - a.x), h = std::abs(b.y - a.y);
+                return image.image && std::abs(a.x + b.x - app.W) < 1 &&
+                       std::abs(a.y + b.y - app.bottom()) < 1 && w <= app.W + 1 && h <= app.bottom() + 1 &&
+                       (std::abs(w - app.W) < 1 || std::abs(h - app.bottom()) < 1);
+            };
+            if (mode == BorderOff) {
+                for (int i = 0; i < buttonCount; ++i) {
+                    if (buttons[i].action != Full)
+                        continue;
+                    auto r = app.button(i);
+                    auto point = MAKELPARAM(int((r.left + r.right) * app.dpi / 2),
+                                            int((r.top + r.bottom) * app.dpi / 2));
+                    SendMessage(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, point);
+                    SendMessage(hwnd, WM_LBUTTONUP, 0, point);
+                }
+            } else
+                SendMessage(hwnd, WM_KEYDOWN, VK_F11, 0);
+            std::cout << "Fullscreen fraction of fit: " << relativeScale() << std::endl;
+            if (!app.full || !fillsViewport() || app.z <= beforeFull)
+                return 278;
+            std::cout << "Fullscreen scale " << beforeFull << " -> " << app.z;
+            SendMessage(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+            std::cout << " -> " << app.z << std::endl;
+            if (app.full || std::abs(app.z - beforeFull) > .0001f)
+                return 279;
+            ShowWindow(hwnd, SW_MAXIMIZE);
+            if (!fillsViewport())
+                return 281;
+            ShowWindow(hwnd, SW_RESTORE);
+            if (std::abs(app.z - beforeFull) > .0001f)
+                return 282;
             wheel(120);
+            if (!settled() || std::abs(app.z / beforeFull - 1.25f) > .0001f)
+                return 283;
+            app.zoom(beforeMinimum, app.W / 2, app.bottom() / 2);
+            if (!settled())
+                return 283;
+            auto larger = smaller;
+            larger.right += 100;
+            larger.bottom += 60;
+            resizeCorner(larger);
+            std::cout << "Relative scale after wheel and corner drag: " << beforeDrag << " -> "
+                      << relativeScale() << std::endl;
+            if (std::abs(relativeScale() - beforeDrag) > .0001f || app.zoomMotion)
+                return 275;
+            resizeCorner(smaller);
+            if (std::abs(relativeScale() - beforeDrag) > .0001f)
+                return 276;
+            probe.move = false;
+            SendMessage(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(int(app.W / 2), int(app.bottom() / 2)));
+            if (probe.move != (mode != BorderOff) || app.drag != (mode == BorderOff))
+                return 254;
+            SendMessage(hwnd, WM_LBUTTONUP, 0, 0);
+            probe.sizes = 0;
+            wheel(120);
+            if (!settled() || probe.sizes != App::transitionFrames) {
+                std::cout << "Incomplete zoom: " << probe.sizes << " frames, " << app.W << "x" << app.H
+                          << " image " << app.z * app.iw() << "x" << app.z * app.ih() << " offset "
+                          << app.dx << "," << app.dy << std::endl;
+                return 255;
+            }
             auto restored = bounds();
+            std::cout << "Round trip " << start.right-start.left << "x" << start.bottom-start.top
+                      << " -> " << smaller.right-smaller.left << "x" << smaller.bottom-smaller.top
+                      << " -> " << restored.right-restored.left << "x" << restored.bottom-restored.top
+                      << " (base " << app.zoomBaseWidth << "," << app.zoomBaseHeight << ", z " << app.z << ")" << std::endl;
             if (std::abs((restored.right - restored.left) - (start.right - start.left)) > 1 ||
                 std::abs((restored.bottom - restored.top) - (start.bottom - start.top)) > 1)
                 return 229;
-            for (int i = 0; i < 12; ++i) {
-                wheel(i % 2 ? 120 : -120);
-                if (app.fullPaint || !app.g.bitmap || app.g.width != UINT(app.W) || app.g.height != UINT(app.H))
-                    return 237;
+            probe.sizes = 0;
+            for (int i = 0; i < 12; ++i)
+                wheel(-10);
+            if (probe.sizes || !settled() || probe.sizes != App::transitionFrames || std::abs(app.z / originalZoom - .8f) > .0001f ||
+                !app.g.bitmap || app.g.width != UINT(app.W) || app.g.height != UINT(app.H))
+                return 237;
+            wheel(120);
+            if (!settled())
+                return 256;
+            auto afterBurst = bounds();
+            if (std::abs(afterBurst.left - restored.left) > 1 || std::abs(afterBurst.top - restored.top) > 1)
+                return 257;
+            if (mode == BorderOff) {
+                auto clickZoom = [&](Action command) {
+                    for (int i = 0; i < buttonCount; ++i) {
+                        if (buttons[i].action != command)
+                            continue;
+                        auto r = app.button(i);
+                        auto point = MAKELPARAM(int((r.left + r.right) * app.dpi / 2),
+                                                int((r.top + r.bottom) * app.dpi / 2));
+                        SendMessage(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, point);
+                        SendMessage(hwnd, WM_LBUTTONUP, 0, point);
+                    }
+                };
+                app.setWheelStep(50);
+                probe.sizes = 0;
+                clickZoom(Minus);
+                if (!settled())
+                    return 258;
+                auto buttonScale = app.z / originalZoom;
+                auto buttonFrames = probe.sizes;
+                SendMessage(hwnd, WM_KEYDOWN, VK_ADD, 0);
+                if (!settled())
+                    return 259;
+                auto keyScale = app.z / originalZoom;
+                wheel(-120);
+                app.stepZoom();
+                clickZoom(Plus);
+                if (!settled())
+                    return 260;
+                auto mixedScale = app.z / originalZoom;
+                std::cout << "50% step: button scale " << buttonScale << ", frames " << buttonFrames
+                          << ", key return " << keyScale << ", wheel + button return " << mixedScale << std::endl;
+                if (std::abs(buttonScale - 1.f / 1.5f) > .0001f || buttonFrames != App::transitionFrames ||
+                    std::abs(keyScale - 1) > .0001f || std::abs(mixedScale - 1) > .0001f)
+                    return 261;
+                app.action(Fit);
+                wheel(-120);
+                wheel(120);
+                if (app.zoomMotion || !app.fit)
+                    return 262;
+                app.setWheelStep(0);
+                wheel(-120);
+                if (app.zoomMotion || !app.fit)
+                    return 263;
+                clickZoom(Minus);
+                if (!settled() || std::abs(app.z / originalZoom - .8f) > .0001f)
+                    return 264;
+                app.action(Plus);
+                if (!settled())
+                    return 265;
+                app.setWheelStep(25);
+                afterBurst = bounds();
             }
             app.action(ZoomWindowFixed);
-            app.action(Plus);
+            auto checkFixed = [&](bool useWheel, int direction) {
+                auto original = bounds();
+                auto initial = app.z;
+                auto anchor = useWheel ? Point2F(std::floor(.31f * app.W), std::floor(.68f * app.bottom()))
+                                       : Point2F(app.W / 2, app.bottom() / 2);
+                auto inverse = app.view();
+                if (!inverse.Invert())
+                    return false;
+                auto source = inverse.TransformPoint(anchor);
+                if (useWheel) {
+                    POINT p{LONG(anchor.x), LONG(anchor.y)};
+                    ClientToScreen(hwnd, &p);
+                    SendMessage(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, WORD(direction * WHEEL_DELTA)), MAKELPARAM(p.x, p.y));
+                } else
+                    app.action(direction > 0 ? Plus : Minus);
+                if (!app.zoomMotion || app.z != initial)
+                    return false;
+                for (unsigned i = 1; i <= App::transitionFrames; ++i) {
+                    if (!app.zoomMotion)
+                        return false;
+                    app.stepZoom();
+                    auto r = bounds();
+                    auto point = app.view().TransformPoint(source);
+                    double expected = 1 + (direction > 0 ? .25 : -.20) * zoomProgress[i];
+                    if (!EqualRect(&original, &r) || app.fullPaint || std::abs(app.z / initial - expected) > .00001 ||
+                        std::abs(point.x - anchor.x) > .01f || std::abs(point.y - anchor.y) > .01f)
+                        return false;
+                }
+                return !app.zoomMotion;
+            };
+            if (!checkFixed(true, 1) || !checkFixed(true, -1) || !checkFixed(false, 1))
+                return 293;
+            std::cout << "Fixed window: 6 frames, wheel and center anchors, cosine scale PASS" << std::endl;
             auto fixed = bounds();
-            if (!EqualRect(&restored, &fixed))
+            if (!EqualRect(&afterBurst, &fixed))
                 return 230;
+            auto fixedScale = app.z;
+            resizeCorner(smaller);
+            if (app.z != fixedScale)
+                return 277;
+            resizeCorner(afterBurst);
             app.action(ZoomWindowFollow);
         }
+        // Exercise off-center wheel input, both size limits and a mode change
+        // in the middle of a wheel animation, independently of monitor size.
+        app.action(Fit);
+        auto origin = bounds();
+        float startScale = app.z;
+        POINT anchor{LONG(app.W * .3f), LONG(app.bottom() * .7f)};
+        auto inverse = app.view();
+        if (!inverse.Invert())
+            return 266;
+        auto source = inverse.TransformPoint(Point2F(float(anchor.x), float(anchor.y)));
+        POINT clientOrigin{};
+        ClientToScreen(hwnd, &anchor);
+        auto roll = [&](int delta) {
+            SendMessage(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, WORD(delta)), MAKELPARAM(anchor.x, anchor.y));
+        };
+        // A second detent adds its own cosine curve to the first one's remaining
+        // frames. The first detent goes to 80%, the second from 80% to 64%.
+        roll(-120);
+        constexpr unsigned halfway = App::transitionFrames / 2;
+        for (unsigned i = 0; i < halfway; ++i)
+            app.stepZoom();
+        roll(-120);
+        for (unsigned i = 1; i <= App::transitionFrames; ++i) {
+            double first = zoomProgress[std::min(halfway + i, App::transitionFrames)];
+            double expected = 1 - .20 * first - .16 * zoomProgress[i];
+            float previous = app.z;
+            app.stepZoom();
+            if (app.z >= previous || std::abs(app.z / startScale - expected) > .00001)
+                return 287;
+        }
+        if (app.zoomMotion || !settled())
+            return 287;
+        std::cout << "Overlapping wheel cosine curves PASS" << std::endl;
+        roll(240);
+        if (!settled())
+            return 288;
+        // Interleave high-resolution wheel packets with actual frame updates.
+        for (int direction : {-1, 1}) {
+            for (int packet = 0; packet < 12; ++packet) {
+                auto before = app.z;
+                roll(10 * direction);
+                app.stepZoom();
+                if ((app.z - before) * direction < 0 || app.fullPaint)
+                    return 289;
+            }
+            if (!settled() || std::abs(app.z / startScale - (direction < 0 ? .8f : 1.f)) > .0001f)
+                return 290;
+        }
+        std::cout << "Interleaved fractional wheel steps PASS" << std::endl;
+        for (int delta : {-120, 120}) {
+            roll(delta);
+            float drift = 0, initial = app.z;
+            std::cout << "Wheel " << delta << " cumulative ratios:";
+            for (unsigned i = 0; i < App::transitionFrames; ++i) {
+                if (!app.zoomMotion)
+                    return 267;
+                double t = double(i + 1) / App::transitionFrames;
+                double due = std::chrono::duration<double, std::milli>(app.transitionDeadline() - app.transitionStarted).count();
+                if (std::abs(due - 100 * t) > .001)
+                    return 292;
+                app.stepZoom();
+                float ratio = app.z / initial;
+                std::cout << ' ' << ratio;
+                if (std::abs(ratio - (1 + (delta > 0 ? .25 : -.20) * zoomProgress[i + 1])) > .00001)
+                    return 291;
+                auto point = app.view().TransformPoint(source);
+                clientOrigin = {};
+                ClientToScreen(hwnd, &clientOrigin);
+                drift = std::max({drift, std::abs(point.x + clientOrigin.x - anchor.x),
+                                  std::abs(point.y + clientOrigin.y - anchor.y)});
+            }
+            std::cout << std::endl << "Wheel " << delta << " max pointer drift (px): " << drift << std::endl;
+            if (!settled() || drift > .025f)
+                return 268;
+        }
+        auto returned = bounds();
+        if (std::abs(returned.left - origin.left) > 1 || std::abs(returned.top - origin.top) > 1)
+            return 270;
+        for (int sign : {1, -1}) {
+            roll(sign * 120 * 16);
+            if (!settled())
+                return 271;
+            auto limit = bounds();
+            float atLimit = app.z;
+            roll(sign * 120);
+            if (bool(app.zoomMotion) != (sign > 0) || !settled())
+                return 294;
+            auto unchanged = bounds();
+            std::cout << "Limit " << sign << ": " << limit.right - limit.left << "x" << limit.bottom - limit.top
+                      << ", scale " << atLimit << " -> " << app.z << ", motion " << bool(app.zoomMotion) << std::endl;
+            if (app.zoomMotion || !EqualRect(&limit, &unchanged) ||
+                std::abs(app.z / atLimit - (sign > 0 ? 1.25f : 1.f)) > .00001f ||
+                std::abs(app.dx) > std::max(0.f, (app.iw() * app.z - app.W) / 2) + 1 ||
+                std::abs(app.dy) > std::max(0.f, (app.ih() * app.z - app.bottom()) / 2) + 1)
+                return 272;
+            if (sign > 0) {
+                roll(-120);
+                if (!settled() || std::abs(app.z - atLimit) > .00001f || !app.atRoundedImageSize())
+                    return 272;
+                roll(-120);
+                for (unsigned i = 0; i < App::transitionFrames; ++i) {
+                    float prev = app.z, w = app.W, h = app.H;
+                    app.stepZoom();
+                    if (app.z >= prev || app.W >= w || app.H >= h || !app.atRoundedImageSize())
+                        return 272;
+                }
+                if (!settled() || std::abs(app.z / atLimit - .8f) > .00001f)
+                    return 272;
+            } else {
+                auto w = app.W, h = app.H;
+                app.action(Right);
+                if (std::abs(app.W - h) > 1 || std::abs(app.H - w) > 1)
+                    return 274;
+                app.action(Left);
+            }
+            app.zoom(startScale, app.W / 2, app.bottom() / 2);
+            SetWindowPos(hwnd, nullptr, origin.left, origin.top, origin.right - origin.left,
+                         origin.bottom - origin.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            app.action(Fit);
+        }
+        roll(-120);
+        app.stepZoom();
+        app.action(ZoomWindowFixed);
+        auto interrupted = bounds();
+        app.stepZoom();
+        auto stopped = bounds();
+        if (app.zoomMotion || app.zoomLayered || (GetWindowLongPtr(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED) ||
+            !EqualRect(&interrupted, &stopped))
+            return 273;
+        app.action(ZoomWindowFollow);
+        std::cout << "Mixed input, zero step, pointer zoom, size limits and cancellation PASS" << std::endl;
+        RemoveWindowSubclass(hwnd, observe, 1);
         app.action(Full);
         auto full = bounds();
         app.action(Minus);
+        if (!app.zoomMotion || !settled())
+            return 295;
         auto sameFull = bounds();
         if (!app.full || !EqualRect(&full, &sameFull))
             return 231;
@@ -1357,6 +3735,8 @@ int wmain(int argc, wchar_t **argv) {
         ShowWindow(hwnd, SW_SHOWMAXIMIZED);
         auto maximized = bounds();
         app.action(Plus);
+        if (!app.zoomMotion || !settled())
+            return 296;
         auto sameMax = bounds();
         if (!IsZoomed(hwnd) || !EqualRect(&maximized, &sameMax))
             return 232;
@@ -1463,6 +3843,7 @@ int wmain(int argc, wchar_t **argv) {
         press(VK_ESCAPE);
         if (app.slides.active || app.loading || app.index != 1 || !IsWindow(hwnd))
             return 203;
+        app.action(EscCloseWindow);
         for (Action mode : {BorderFixed, BorderFollow, Full}) {
             app.action(mode);
             auto border = app.borderMode;
@@ -1480,7 +3861,7 @@ int wmain(int argc, wchar_t **argv) {
                 return 198;
             app.paint();
             press(VK_ESCAPE);
-            if (app.slides.active || app.full != (mode == Full) || app.borderMode != border || app.g.outgoing.image)
+            if (!IsWindow(hwnd) || app.slides.active || app.full != (mode == Full) || app.borderMode != border || app.g.outgoing.image)
                 return 206;
         }
         app.action(Full);
@@ -1516,6 +3897,8 @@ int wmain(int argc, wchar_t **argv) {
         if (!wait([&] { return !app.g.outgoing.image; }))
             return 219;
         app.paint();
+        if (app.transitionTick != 6)
+            return 298;
         std::cout << "Large-window fade PASS, GPU path " << bool(app.g.accelerated) << std::endl;
         SendMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(client.right, client.bottom));
         app.open(L"test/smoke/11.gif");
@@ -1808,6 +4191,8 @@ int wmain(int argc, wchar_t **argv) {
             return 128;
         if (archiveError) {
             bool ok = !app.pic && !app.message.empty();
+            if (archiveLimit)
+                ok = ok && app.message.find(L"512 MiB") != wstring::npos;
             if (ok && app.files.size() > 1) {
                 auto error = app.message;
                 auto ready = [&] { return app.loader.hasPreview(app.files[1], app.previewBounds()); };
@@ -2469,6 +4854,8 @@ int wmain(int argc, wchar_t **argv) {
         auto starts = app.loader.decodeStarts.load();
         constexpr int ticks = 31;
         for (int i = 0; i < ticks; ++i) {
+            auto tickStart = GetTickCount64();
+            auto lastTick = app.lastWheelStep;
             SendMessage(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, WORD(-WHEEL_DELTA)), 0);
             settle(20);
             // The first detent may show the ready preview immediately. Coalesce
@@ -2482,8 +4869,14 @@ int wmain(int argc, wchar_t **argv) {
                 continue;
             }
             if (!app.loading || app.pic != oldImage || app.g.bitmap.Get() != oldBitmap.Get() ||
-                app.displayedIndex != shown || app.loader.decodeStarts != starts)
+                app.displayedIndex != shown || app.loader.decodeStarts != starts) {
+                std::cerr << "Wheel tick " << i << " gap " << (lastTick ? tickStart - lastTick : 0)
+                          << " ms, elapsed " << GetTickCount64() - tickStart << " ms, loading " << app.loading
+                          << ", bitmap changed " << (app.g.bitmap.Get() != oldBitmap.Get()) << ", shown "
+                          << shown << " -> " << app.displayedIndex << ", decodes " << app.loader.decodeStarts - starts
+                          << std::endl;
                 return 84;
+            }
         }
         if (!wait([&] { return !app.loading; }) || !app.pic ||
             app.index != (initial + ticks) % app.files.size() || app.displayedIndex != app.index)
@@ -2542,17 +4935,19 @@ int wmain(int argc, wchar_t **argv) {
         for (UINT step : {0u, 1u, 25u, 37u, 100u}) {
             app.setWheelStep(step);
             wheel(120, MK_CONTROL);
-            if (app.index != 0 || std::abs(app.z / original - (1.f + step / 100.f)) > 0.00001f || (!step && !app.fit))
+            if (!wait([&] { return !app.zoomMotion; }) || app.index != 0 || std::abs(app.z / original - (1.f + step / 100.f)) > 0.00001f || (!step && !app.fit))
                 return 46;
             wheel(-120, MK_CONTROL);
-            if (app.index != 0 || std::abs(app.z / original - 1.f) > 0.00001f)
+            if (!wait([&] { return !app.zoomMotion; }) || app.index != 0 || std::abs(app.z / original - 1.f) > 0.00001f)
                 return 57;
         }
         app.action(ZoomWheel);
         wheel(120);
-        if (app.index || std::abs(app.z / original - 2.f) > .00001f)
+        if (!wait([&] { return !app.zoomMotion; }) || app.index || std::abs(app.z / original - 2.f) > .00001f)
             return 89;
         wheel(-120);
+        if (!wait([&] { return !app.zoomMotion; }))
+            return 297;
         app.action(ZoomCtrlWheel);
         std::cout << "0-100% wheel steps and both zoom bindings PASS" << std::endl;
         wheel(-60);

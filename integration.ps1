@@ -1,4 +1,4 @@
-param([switch]$Remove)
+﻿param([switch]$Remove)
 $ErrorActionPreference = 'Stop'
 $exe = Join-Path $PSScriptRoot 'MyPic.exe'
 $classes = 'HKCU:\Software\Classes'
@@ -15,6 +15,7 @@ function Set-ViewerValue($key,$name,$value) {
 if ($Remove) {
     # Include optional formats only when cleaning up selections made in Settings.
     $extensions += '.psd','.ai','.svg','.zip','.cbz','.7z','.cb7','.rar','.cbr'
+    $extensions += '.tar','.tgz','.gz','.xz','.bz2','.zst','.txz','.tbz','.tbz2','.tzst'
     $previous = Get-Item -LiteralPath "$app\PreviousAssociations" -ErrorAction SilentlyContinue
     foreach ($ext in $extensions) {
         $key = Get-Item -LiteralPath "$classes\$ext" -ErrorAction SilentlyContinue
@@ -26,6 +27,8 @@ if ($Remove) {
                 else { $editable.DeleteValue('', $false) }
             } finally { $editable.Close() }
         }
+        $verb = "$classes\SystemFileAssociations\$ext\shell\MyPic.Open"
+        if (Test-Path -LiteralPath $verb) { Remove-Item -LiteralPath $verb -Recurse -Force }
         Remove-ItemProperty -LiteralPath "$classes\$ext\OpenWithProgids" -Name $prog -ErrorAction SilentlyContinue
     }
     Remove-ItemProperty -LiteralPath $registered -Name MyPic -ErrorAction SilentlyContinue
@@ -36,7 +39,9 @@ if ($Remove) {
     if (!(Test-Path -LiteralPath $exe)) { throw 'Keep integration.ps1 next to MyPic.exe.' }
     Set-ViewerValue "$classes\$prog" '(default)' 'MyPic Image'
     Set-ViewerValue "$classes\$prog\DefaultIcon" '(default)' ('"{0}",0' -f $exe)
-    Set-ViewerValue "$classes\$prog\shell\open\command" '(default)' ('"{0}" "%1"' -f $exe)
+    $command = '"{0}" "%1"' -f $exe
+    Set-ViewerValue "$classes\$prog\shell" '(default)' 'open'
+    Set-ViewerValue "$classes\$prog\shell\open\command" '(default)' $command
     Set-ViewerValue $app ApplicationName MyPic
     Set-ViewerValue $app ApplicationIcon ('"{0}",0' -f $exe)
     Set-ViewerValue $app ApplicationDescription 'Local image viewer'
@@ -44,6 +49,10 @@ if ($Remove) {
     foreach ($ext in $extensions) {
         Set-ViewerValue "$app\FileAssociations" $ext $prog
         Set-ViewerValue "$classes\$ext\OpenWithProgids" $prog ''
+        $verb = "$classes\SystemFileAssociations\$ext\shell\MyPic.Open"
+        Set-ViewerValue "$verb\command" '(default)' $command
+        Set-ViewerValue $verb Icon ('"{0}",0' -f $exe)
+        Set-ViewerValue $verb '(default)' '用 MyPic 打开'
     }
 }
 Add-Type -Namespace Viewer -Name Shell -MemberDefinition '[System.Runtime.InteropServices.DllImport("shell32.dll")] public static extern void SHChangeNotify(int eventId, uint flags, System.IntPtr a, System.IntPtr b);'

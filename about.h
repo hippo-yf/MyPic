@@ -9,6 +9,7 @@
 
 inline constexpr wchar_t currentVersion[] = L"" MYPIC_VERSION;
 inline constexpr wchar_t releasePage[] = L"https://github.com/hippo-yf/MyPic/releases/latest";
+inline constexpr wchar_t giteeReleasePage[] = L"https://gitee.com/hippo-yf/MyPic/releases";
 
 using ReleaseVersion = std::array<unsigned, 3>;
 inline std::optional<ReleaseVersion> parseRelease(std::wstring_view tag) {
@@ -67,9 +68,9 @@ inline wstring latestRelease() {
 
 struct AboutDialog : PopupStyle {
     std::future<wstring> &pending;
-    wstring status, detail;
+    wstring status = L"版本更新", detail = L"点击「检查更新」查询 GitHub 上的最新正式版。";
     HWND hot{};
-    bool newer = false;
+    bool checking = false, newer = false;
     AboutDialog(HWND owner, Palette palette, std::future<wstring> &job)
         : PopupStyle(palette, GetDpiForWindow(owner)), pending(job) {}
     void result(const wstring &tag) {
@@ -77,7 +78,7 @@ struct AboutDialog : PopupStyle {
         newer = local && remote && *remote > *local;
         if (!local || !remote) {
             status = L"无法检查更新";
-            detail = L"请检查网络后重试，或前往 GitHub 查看发布页。";
+            detail = L"请检查网络后重试，或前往 GitHub、Gitee 查看发布版本。";
         } else {
             status = newer ? L"发现新版本" : *local == *remote ? L"已是最新版本" : L"当前版本高于公开版本";
             detail = L"GitHub 最新正式版  " + tag;
@@ -88,6 +89,7 @@ struct AboutDialog : PopupStyle {
         status = L"正在检查更新…";
         detail = L"正在连接 GitHub";
         EnableWindow(GetDlgItem(dlg, IDOK), FALSE);
+        SetDlgItemText(dlg, IDC_RELEASES, L"GitHub 发布页");
         InvalidateRect(dlg, nullptr, FALSE);
         // The worker owns no window or dialog state. Reopening can reuse a pending request.
         try {
@@ -97,8 +99,10 @@ struct AboutDialog : PopupStyle {
                 std::thread(std::move(task)).detach();
                 pending = std::move(job);
             }
-            if (SetTimer(dlg, 1, 100, nullptr))
+            if (SetTimer(dlg, 1, 100, nullptr)) {
+                checking = true;
                 return;
+            }
         } catch (const std::exception &) {}
         result({});
         EnableWindow(GetDlgItem(dlg, IDOK), TRUE);
@@ -125,31 +129,34 @@ struct AboutDialog : PopupStyle {
             SetWindowLongPtr(dlg, DWLP_USER, lp);
             self->centerDialog(dlg);
             SetWindowText(dlg, L"MyPic · 关于和更新");
-            self->place(dlg, IDC_RELEASES, self->rect(24, 194, 168, 232));
-            self->place(dlg, IDOK, self->rect(202, 194, 320, 232));
-            self->place(dlg, IDCANCEL, self->rect(332, 194, 424, 232));
+            self->place(dlg, IDC_RELEASES, self->rect(24, 194, 136, 232));
+            self->place(dlg, IDC_GITEE_RELEASES, self->rect(146, 194, 248, 232));
+            self->place(dlg, IDOK, self->rect(262, 194, 352, 232));
+            self->place(dlg, IDCANCEL, self->rect(362, 194, 424, 232));
             SetDlgItemText(dlg, IDC_RELEASES, L"GitHub 发布页");
+            SetDlgItemText(dlg, IDC_GITEE_RELEASES, L"Gitee 发布页");
             SetDlgItemText(dlg, IDOK, L"检查更新");
             SetDlgItemText(dlg, IDCANCEL, L"关闭");
+            SendMessage(dlg, DM_SETDEFID, IDCANCEL, 0);
             SetFocus(GetDlgItem(dlg, IDCANCEL));
-            self->checkNow(dlg);
             return FALSE;
         }
         if (!self)
             return FALSE;
         switch (msg) {
         case WM_TIMER:
-            if (wp != 1 || !self->pending.valid() ||
+            if (wp != 1 || !self->checking || !self->pending.valid() ||
                 self->pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
                 break;
             KillTimer(dlg, 1);
+            self->checking = false;
             try {
                 self->result(self->pending.get());
             } catch (const std::exception &) {
                 self->result({});
             }
             EnableWindow(GetDlgItem(dlg, IDOK), TRUE);
-            SetDlgItemText(dlg, IDC_RELEASES, self->newer ? L"查看新版下载" : L"GitHub 发布页");
+            SetDlgItemText(dlg, IDC_RELEASES, self->newer ? L"GitHub 下载" : L"GitHub 发布页");
             InvalidateRect(dlg, nullptr, FALSE);
             return TRUE;
         case WM_PAINT: {
@@ -163,7 +170,7 @@ struct AboutDialog : PopupStyle {
             auto child = reinterpret_cast<HWND>(wp);
             if (self->hot != child) {
                 self->hot = child;
-                for (int id : {IDC_RELEASES, IDOK, IDCANCEL})
+                for (int id : {IDC_RELEASES, IDC_GITEE_RELEASES, IDOK, IDCANCEL})
                     InvalidateRect(GetDlgItem(dlg, id), nullptr, FALSE);
             }
             break;
@@ -176,19 +183,21 @@ struct AboutDialog : PopupStyle {
                       d.itemState & ODS_FOCUS ? c.accent : UINT_MAX);
             wchar_t label[64]{};
             GetWindowText(d.hwndItem, label, 64);
+            bool link = d.CtlID == IDC_RELEASES || d.CtlID == IDC_GITEE_RELEASES;
             self->text(d.hDC, d.rcItem, label, self->body,
-                       d.itemState & ODS_DISABLED ? c.muted : d.CtlID == IDC_RELEASES ? c.accent : c.text,
+                       d.itemState & ODS_DISABLED ? c.muted : link ? c.accent : c.text,
                        DT_CENTER);
             return TRUE;
         }
         case WM_COMMAND:
-            if (LOWORD(wp) == IDOK) {
+            if (LOWORD(wp) == IDOK && HIWORD(wp) == BN_CLICKED) {
                 if (IsWindowEnabled(GetDlgItem(dlg, IDOK)))
                     self->checkNow(dlg);
                 return TRUE;
             }
-            if (LOWORD(wp) == IDC_RELEASES) {
-                ShellExecute(dlg, L"open", releasePage, nullptr, nullptr, SW_SHOWNORMAL);
+            if (LOWORD(wp) == IDC_RELEASES || LOWORD(wp) == IDC_GITEE_RELEASES) {
+                auto url = LOWORD(wp) == IDC_GITEE_RELEASES ? giteeReleasePage : releasePage;
+                ShellExecute(dlg, L"open", url, nullptr, nullptr, SW_SHOWNORMAL);
                 return TRUE;
             }
             if (LOWORD(wp) != IDCANCEL)

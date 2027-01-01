@@ -6,7 +6,7 @@
 class ImageScanner {
   public:
     enum class Kind { File, Folder, Archive };
-    void start(HWND window, Path path, Kind kind, UINT depth = 0);
+    void start(HWND window, Path path, Kind kind, UINT depth = 0, bool archives = false);
     void cancel();
     bool take(UINT id, List &files);
     ~ImageScanner();
@@ -17,6 +17,7 @@ class ImageScanner {
         Path path;
         Kind kind{};
         UINT depth{};
+        bool archives{};
     };
     std::mutex mutex;
     std::condition_variable_any ready;

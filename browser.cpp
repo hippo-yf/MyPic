@@ -2,13 +2,24 @@
 #include <exdisp.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <string_view>
 
 bool supported(const Path &p) {
-    auto ext = p.extension();
-    for (auto e : imageExtensions)
-        if (!_wcsicmp(ext.c_str(), e))
-            return true;
-    return false;
+    // The extension list is ASCII. Fold the suffix once per directory entry,
+    // including for unsupported files in large mixed folders.
+    static constexpr auto formats = [] {
+        std::array<std::wstring_view, imageExtensions.size()> names{};
+        std::copy(imageExtensions.begin(), imageExtensions.end(), names.begin());
+        std::sort(names.begin(), names.end());
+        return names;
+    }();
+    auto ext = p.extension().wstring();
+    if (ext.empty())
+        return false;
+    for (auto &ch : ext)
+        if (ch >= L'A' && ch <= L'Z')
+            ch += L'a' - L'A';
+    return std::binary_search(formats.begin(), formats.end(), std::wstring_view(ext));
 }
 
 // Use the selected item to distinguish Explorer tabs and windows.
@@ -68,7 +79,7 @@ static List explorer(const Path &file, std::stop_token stop) {
     return {};
 }
 
-List browse(const Path &file, std::stop_token stop, UINT depth) {
+List browse(const Path &file, std::stop_token stop, UINT depth, bool archives) {
     if (!depth) {
         try {
             auto list = explorer(file, stop);
@@ -77,26 +88,39 @@ List browse(const Path &file, std::stop_token stop, UINT depth) {
         } catch (HRESULT) {
         }
     }
-    auto files = folderImages(file.parent_path(), stop, depth);
+    auto files = folderImages(file.parent_path(), stop, depth, archives);
     if (!supported(file))
         files.push_back(file);
     return files;
 }
 
-List folderImages(const Path &folder, std::stop_token stop, UINT depth) {
+List folderImages(const Path &folder, std::stop_token stop, UINT depth, bool archives) {
     List files;
-    auto less = [&](const Path &a, const Path &b) {
-        if (stop.stop_requested())
-            throw E_ABORT;
-        auto order = StrCmpLogicalW(a.c_str(), b.c_str());
-        return order ? order < 0 : a < b;
-    };
+    std::shared_ptr<PackedTarCache> cache;
     // Emit each folder's images before visiting its children in natural order.
     // An explicit stack keeps open directory handles independent of depth.
-    std::vector<std::pair<Path, UINT>> pending{{folder, depth}};
+    struct Child {
+        Path path;
+        UINT remaining;
+        bool archive;
+    };
+    std::vector<Child> pending{{folder, depth, false}};
     while (!pending.empty() && !stop.stop_requested()) {
-        auto [dir, remaining] = std::move(pending.back());
+        auto [dir, remaining, archive] = std::move(pending.back());
         pending.pop_back();
+        if (archive) {
+            try {
+                if (!cache)
+                    cache = std::make_shared<PackedTarCache>();
+                auto members = archiveImages(dir, stop, remaining, cache);
+                files.insert(files.end(), std::make_move_iterator(members.begin()), std::make_move_iterator(members.end()));
+            } catch (HRESULT) {
+                // An unreadable archive must not hide the rest of the folder.
+                if (stop.stop_requested())
+                    return {};
+            }
+            continue;
+        }
         auto first = files.size(), child = pending.size();
         std::error_code ec;
         for (fs::directory_iterator it(dir, ec), end; !ec && it != end && !stop.stop_requested();
@@ -106,7 +130,10 @@ List folderImages(const Path &folder, std::stop_token stop, UINT depth) {
             if (remaining && it->is_directory(err)) {
                 // Never follow junctions or directory symlinks into cycles.
                 if (!(GetFileAttributesW(path.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT))
-                    pending.emplace_back(path, remaining - 1);
+                    pending.push_back({path, remaining - 1, false});
+            } else if (remaining && archives && isArchive(path) && it->is_regular_file(err)) {
+                if (!(GetFileAttributesW(path.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT))
+                    pending.push_back({path, remaining - 1, true});
             } else if (supported(path) && it->is_regular_file(err)) {
                 files.push_back(path);
             }
@@ -115,21 +142,29 @@ List folderImages(const Path &folder, std::stop_token stop, UINT depth) {
             throw fs::filesystem_error("Cannot enumerate directory", dir, ec);
         if (stop.stop_requested())
             return {};
+        // These two ranges contain siblings only. Skip their common path in
+        // each natural comparison without allocating filename() temporaries.
+        auto less = [&, prefix = dir.native().size()](const Path &a, const Path &b) {
+            if (stop.stop_requested())
+                throw E_ABORT;
+            int order = StrCmpLogicalW(a.c_str() + prefix, b.c_str() + prefix);
+            return order ? order < 0 : a < b;
+        };
         std::sort(files.begin() + first, files.end(),
                   [&](const auto &a, const auto &b) { return less(a.path, b.path); });
         std::sort(pending.begin() + child, pending.end(),
-                  [&](const auto &a, const auto &b) { return less(b.first, a.first); });
+                  [&](const auto &a, const auto &b) { return less(b.path, a.path); });
     }
     return files;
 }
 
-void ImageScanner::start(HWND window, Path path, Kind kind, UINT depth) {
+void ImageScanner::start(HWND window, Path path, Kind kind, UINT depth, bool archives) {
     cancel();
     std::lock_guard lock(mutex);
     if (!worker.joinable())
         worker = std::jthread([this](auto end) { run(end); });
     stop = std::stop_source{};
-    pending = {window, std::move(path), kind, depth};
+    pending = {window, std::move(path), kind, depth, archives};
     ready.notify_one();
 }
 
@@ -166,20 +201,22 @@ void ImageScanner::run(std::stop_token end) {
         auto token = stop.get_token();
         lock.unlock();
         List result;
-        bool failed = false;
+        HRESULT error = S_OK;
         try {
             switch (job.kind) {
-            case Kind::File: result = browse(job.path, token, job.depth); break;
-            case Kind::Folder: result = folderImages(job.path, token, job.depth); break;
+            case Kind::File: result = browse(job.path, token, job.depth, job.archives); break;
+            case Kind::Folder: result = folderImages(job.path, token, job.depth, job.archives); break;
             case Kind::Archive: result = archiveImages(job.path, token); break;
             }
+        } catch (HRESULT hr) {
+            error = hr;
         } catch (...) {
-            failed = true;
+            error = E_FAIL;
         }
         lock.lock();
         if (!token.stop_requested()) {
             found = std::move(result);
-            PostMessage(job.window, listed, generation, failed);
+            PostMessage(job.window, listed, generation, error);
         }
     }
 }

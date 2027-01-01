@@ -67,7 +67,9 @@ struct Region {
     UINT rows() const { return previewH ? previewH : (h + step - 1) / step; }
 };
 inline constexpr size_t previewBudget = 32ull << 20;
-Region previewRegion(UINT width, UINT height, SIZE bounds, bool scalable = false);
+// A display limit requests the active raster view. Cached neighbours always
+// use the smaller preview budget, even on a very large monitor.
+Region previewRegion(UINT width, UINT height, SIZE bounds, bool scalable = false, UINT displayLimit = 0);
 // A path can be replaced while it is displayed, even with its timestamp preserved.
 struct FileStamp {
     DWORD volume;
@@ -77,6 +79,12 @@ struct FileStamp {
 std::optional<FileStamp> fileStamp(const Path &);
 // Global preference. Image::RawSource records the source actually available.
 enum class RawMode { Preview, HighQuality };
+// The load worker decodes frame zero. Subsequent calls are serialized on
+// the detail worker and can reuse a buffer evicted from the playback cache.
+struct AnimationStream {
+    virtual ~AnimationStream() = default;
+    virtual Bytes decodeFrame(UINT index, std::stop_token cancel, Bytes buffer) = 0;
+};
 struct Image {
     enum class RawSource { None, Decoded, EmbeddedPreview };
     enum class DesignSource { None, Composite, FirstPage, Thumbnail, Svg };
@@ -85,6 +93,9 @@ struct Image {
     size_t jpegOffset = 0;
     std::optional<FileStamp> stamp;
     bool animationPreview = false;
+    // Streamed images keep timing for every frame, but only a bounded set
+    // has pixels. size() still reports the cost of retaining the whole movie.
+    std::shared_ptr<AnimationStream> stream;
     bool hasTransparency = false;
     // Pixels stay in file order. Only the display axes change for EXIF 5..8.
     UINT orientation = 1;
@@ -99,16 +110,18 @@ struct Image {
     float previewScale() const {
         return sourceWidth() >= sourceHeight() ? float(width) / sourceWidth() : float(height) / sourceHeight();
     }
-    Region fittedRegion(SIZE bounds, bool rotated = false) const {
+    Region fittedRegion(SIZE bounds, bool rotated = false, UINT displayLimit = 0) const {
         if ((orientation >= 5) != rotated)
             std::swap(bounds.cx, bounds.cy);
-        return previewRegion(sourceWidth(), sourceHeight(), bounds, scalable());
+        return previewRegion(sourceWidth(), sourceHeight(), bounds, scalable(), displayLimit);
     }
     std::vector<Frame> frames;
     size_t size() const { return size_t(width) * height * 4 * frames.size(); }
 };
 using Picture = std::shared_ptr<Image>;
 struct Archive;
+// A mixed folder list can retain at most one unpacked TAR between reads.
+using PackedTarCache = std::atomic<std::shared_ptr<Archive>>;
 struct ImageFile {
     Path path; // Member name for archives. Never use it as a filesystem path.
     std::shared_ptr<Archive> archive;
@@ -120,17 +133,26 @@ struct ImageFile {
     const Path &diskPath() const;
 };
 using List = std::vector<ImageFile>;
-inline constexpr LPCWSTR archiveExtensions[] = {L".zip", L".cbz", L".7z", L".cb7", L".rar", L".cbr"};
+inline constexpr LPCWSTR comicArchiveExtensions[] = {L".cbz", L".cb7", L".cbr"};
+inline constexpr auto archiveExtensions = [] {
+    constexpr LPCWSTR other[] = {L".zip", L".7z", L".rar", L".tar", L".tgz", L".gz", L".xz",
+                                  L".bz2", L".zst", L".txz", L".tbz", L".tbz2", L".tzst"};
+    std::array<LPCWSTR, std::size(other) + std::size(comicArchiveExtensions)> all{};
+    std::copy(std::begin(other), std::end(other),
+              std::copy(std::begin(comicArchiveExtensions), std::end(comicArchiveExtensions), all.begin()));
+    return all;
+}();
 bool isArchive(const Path &);
 bool supported(const Path &);
-List archiveImages(const Path &, std::stop_token);
+List archiveImages(const Path &, std::stop_token, std::optional<UINT> depth = {},
+                   std::shared_ptr<PackedTarCache> cache = {});
 std::shared_ptr<Bytes> archiveData(const ImageFile &, std::stop_token, bool prefetch);
 void trimArchiveData(const ImageFile &, bool keepCurrent);
 Picture decode(const ImageFile &, std::stop_token, Region = {}, SIZE = {}, bool prefetch = false,
-               const Image *reference = nullptr, RawMode mode = RawMode::Preview);
-List browse(const Path &, std::stop_token, UINT depth = 0);
-List folderImages(const Path &, std::stop_token, UINT depth = 0);
-constexpr UINT loaded = WM_APP + 1, listed = WM_APP + 2, detailed = WM_APP + 3;
+               const Image *reference = nullptr, RawMode mode = RawMode::Preview, const FileStamp *stamp = nullptr);
+List browse(const Path &, std::stop_token, UINT depth = 0, bool archives = false);
+List folderImages(const Path &, std::stop_token, UINT depth = 0, bool archives = false);
+constexpr UINT loaded = WM_APP + 1, listed = WM_APP + 2, detailed = WM_APP + 3, frameReady = WM_APP + 4;
 inline bool same(const Path &a, const Path &b) { return !_wcsicmp(a.c_str(), b.c_str()); }
 inline bool sameFile(const ImageFile &a, const ImageFile &b) {
     return a.archive == b.archive && a.entry == b.entry && same(a.path, b.path);

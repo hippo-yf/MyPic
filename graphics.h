@@ -53,6 +53,7 @@ struct Graphics {
     ComPtr<ID2D1RenderTarget> dc;
     ComPtr<ID2D1DeviceContext> accelerated;
     ComPtr<ID2D1HwndRenderTarget> compact;
+    ComPtr<ID2D1DCRenderTarget> clipped;
     ComPtr<ID2D1Bitmap1> target;
     ComPtr<ID2D1Bitmap> bitmap;
     ComPtr<ID2D1Bitmap> detail;
@@ -71,6 +72,7 @@ struct Graphics {
         D2D1_RECT_F dest{};
         float scale = 1, cell = 0;
         float width = 0, height = 0;
+        bool subpixel = false;
     } outgoing;
     bool upload(const Picture &source, UINT frame, ComPtr<ID2D1Bitmap> &dest) {
         auto props = BitmapProperties(PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
@@ -115,18 +117,24 @@ struct Graphics {
         check(d2d->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &accelerated));
         dc = accelerated;
     }
-    void init(HWND window, UINT w, UINT h, bool useGpu) {
+    void init(HWND window, UINT w, UINT h, bool useGpu, bool clipToDesktop = false) {
         gpuRequested = useGpu;
         // A single software surface avoids the driver and swap chain for small stills.
-        if (!useGpu) {
+        if (clipToDesktop || !useGpu) {
             ComPtr<ID2D1Factory> factory;
             check(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf()));
             auto props = RenderTargetProperties(
                 D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                 PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96, 96);
-            if (SUCCEEDED(factory->CreateHwndRenderTarget(
+            if (clipToDesktop) {
+                // Bind just the part of an oversized window on the desktop.
+                // A swap chain would allocate the full client area.
+                check(factory->CreateDCRenderTarget(&props, &clipped));
+                dc = clipped;
+            } else if (SUCCEEDED(factory->CreateHwndRenderTarget(
                     props,
-                    HwndRenderTargetProperties(window, SizeU(w, h), D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS),
+                    HwndRenderTargetProperties(window, SizeU(w, h),
+                        D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS | D2D1_PRESENT_OPTIONS_IMMEDIATELY),
                     &compact))) {
                 dc = compact;
                 width = w;
@@ -135,6 +143,9 @@ struct Graphics {
         }
         if (!dc)
             initGpu(window);
+        initUi();
+    }
+    void initUi() {
         dc->SetDpi(96, 96);
         check(dc->CreateSolidColorBrush(ColorF(0xffffff), &brush));
         check(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
@@ -179,6 +190,26 @@ struct Graphics {
         width = w;
         height = h;
     }
+    // A compatible target shares the current image, detail tile and brushes.
+    // It can be submitted as a single HDC without resizing the HWND surface.
+    void initLayer(const Graphics &source, UINT w, UINT h) {
+        ComPtr<ID2D1BitmapRenderTarget> targetDC;
+        auto size = SizeU(w, h);
+        auto format = PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+        check(source.dc->CreateCompatibleRenderTarget(
+            nullptr, &size, &format, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_GDI_COMPATIBLE, &targetDC));
+        dc = targetDC;
+        if (source.accelerated)
+            check(dc.As(&accelerated));
+        brush = source.brush;
+        checker = source.checker;
+        body = source.body;
+        infoSmall = source.infoSmall;
+        badge = source.badge;
+        icons = source.icons;
+        width = w;
+        height = h;
+    }
     void drawCheckerboard(D2D1_RECT_F area, float cell) {
         if (!checker) {
             constexpr UINT light = 0xffffffff, gray = 0xffe6e6e6;
@@ -208,16 +239,20 @@ struct Graphics {
         if (accelerated && v.scale < 1)
             accelerated->DrawBitmap(v.image.Get(), &v.dest, 1.f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
                                     nullptr);
-        else
-            dc->DrawBitmap(v.image.Get(), &v.dest, 1.f,
-                           v.scale == 1 ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
-                                        : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        else {
+            // A centered window can put an odd-size picture between pixels
+            // at 100%. Nearest sampling would shift that one frame by half a pixel.
+            auto filter = v.scale == 1 && !v.subpixel ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                                                      : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+            dc->DrawBitmap(v.image.Get(), &v.dest, 1.f, filter);
+        }
     }
-    void drawTransition(const ImageView &next, SlideEffect effect, float progress, UINT background) {
+    void drawTransition(const ImageView &next, SlideEffect effect, float progress, UINT background,
+                        D2D1_POINT_2F offset = {}) {
         float w = next.width, h = next.height;
         auto canvas = RectF(0, 0, w, h);
-        auto identity = Matrix3x2F::Identity();
-        dc->SetTransform(identity);
+        auto base = Matrix3x2F::Translation(offset.x, offset.y);
+        dc->SetTransform(base);
         dc->PushAxisAlignedClip(canvas, D2D1_ANTIALIAS_MODE_ALIASED);
         // BorderFollow can change the viewport between the two pictures.
         auto old = outgoing;
@@ -229,25 +264,25 @@ struct Graphics {
         }
         float t = progress * progress * (3.f - 2.f * progress);
         if (effect == SlideEffect::Fade) {
-            drawView(old);
-            dc->SetTransform(identity);
+            drawView(old, offset.x, offset.y);
+            dc->SetTransform(base);
             // Fade the entire incoming canvas as one opaque group, including
             // letterboxing and the checkerboard behind translucent pixels.
             auto layer = LayerParameters(canvas);
             layer.opacity = t;
             dc->PushLayer(layer, nullptr);
             rect(canvas, background);
-            drawView(next);
+            drawView(next, offset.x, offset.y);
             dc->PopLayer();
         } else {
             float x = effect == SlideEffect::Left ? std::round(w * (1 - t)) : 0;
             float y = effect == SlideEffect::Up ? std::round(h * (1 - t)) : 0;
-            drawView(old, x ? x - w : 0, y ? y - h : 0);
-            dc->SetTransform(identity);
+            drawView(old, offset.x + (x ? x - w : 0), offset.y + (y ? y - h : 0));
+            dc->SetTransform(base);
             float inset = effect == SlideEffect::Reveal ? std::floor(w * (1 - t) / 2) : 0;
             dc->PushAxisAlignedClip(RectF(x + inset, y, w - inset, h), D2D1_ANTIALIAS_MODE_ALIASED);
             dc->Clear(ColorF(background));
-            drawView(next, x, y);
+            drawView(next, offset.x + x, offset.y + y);
             dc->PopAxisAlignedClip();
         }
         dc->PopAxisAlignedClip();

@@ -1,11 +1,12 @@
 #pragma once
 #include "viewer.h"
-#include <shellapi.h>
 #include <shlobj.h>
+#include <shlwapi.h>
 
+// General-purpose archives stay with the user's archive manager.
 inline constexpr auto formatExtensions = [] {
-    std::array<LPCWSTR, imageExtensions.size() + std::size(archiveExtensions)> all{};
-    std::copy(std::begin(archiveExtensions), std::end(archiveExtensions),
+    std::array<LPCWSTR, imageExtensions.size() + std::size(comicArchiveExtensions)> all{};
+    std::copy(std::begin(comicArchiveExtensions), std::end(comicArchiveExtensions),
               std::copy(imageExtensions.begin(), imageExtensions.end(), all.begin()));
     return all;
 }();
@@ -13,12 +14,19 @@ using AssociationSelection = std::array<bool, formatExtensions.size()>;
 inline constexpr LPCWSTR associationKey = L"Software\\MyPic\\Capabilities\\FileAssociations";
 inline constexpr LPCWSTR backupKey = L"Software\\MyPic\\Capabilities\\PreviousAssociations";
 
+// An extension-specific secondary verb remains available even if the user
+// chooses a different default app. Never add this to a shared image ProgID.
+inline wstring viewerVerbKey(LPCWSTR ext) {
+    return wstring(L"Software\\Classes\\SystemFileAssociations\\") + ext + L"\\shell\\MyPic.Open";
+}
+
 // Keep these per-user keys compatible with integration.ps1 -Remove.
 template <class Writer, class Range = decltype(associationExtensions)>
 LSTATUS registerViewer(const wstring &exe, Writer write, const Range &extensions = associationExtensions) {
     const wstring classes = L"Software\\Classes\\", prog = L"MyPic.Image";
     const wstring caps = L"Software\\MyPic\\Capabilities";
     const wstring quoted = L"\"" + exe + L"\"", icon = quoted + L",0";
+    const wstring command = quoted + L" \"%1\"";
     LSTATUS result = ERROR_SUCCESS;
     auto put = [&](const wstring &key, LPCWSTR name, const wstring &value) {
         if (result == ERROR_SUCCESS)
@@ -26,7 +34,8 @@ LSTATUS registerViewer(const wstring &exe, Writer write, const Range &extensions
     };
     put(classes + prog, L"", L"MyPic Image");
     put(classes + prog + L"\\DefaultIcon", L"", icon);
-    put(classes + prog + L"\\shell\\open\\command", L"", quoted + L" \"%1\"");
+    put(classes + prog + L"\\shell", L"", L"open");
+    put(classes + prog + L"\\shell\\open\\command", L"", command);
     put(caps, L"ApplicationName", L"MyPic");
     put(caps, L"ApplicationIcon", icon);
     put(caps, L"ApplicationDescription", L"Local image viewer");
@@ -34,6 +43,10 @@ LSTATUS registerViewer(const wstring &exe, Writer write, const Range &extensions
     for (auto ext : extensions) {
         put(classes + ext + L"\\OpenWithProgids", prog.c_str(), L"");
         put(associationKey, ext, prog);
+        auto verb = viewerVerbKey(ext);
+        put(verb + L"\\command", L"", command);
+        put(verb, L"Icon", icon);
+        put(verb, L"", L"用 MyPic 打开");
     }
     return result;
 }
@@ -85,6 +98,27 @@ template <class Reader> AssociationSelection registeredFormats(Reader read) {
     return selected;
 }
 
+inline wstring viewerExecutable() {
+    wchar_t path[32768];
+    auto len = GetModuleFileNameW(nullptr, path, ARRAYSIZE(path));
+    return len && len < ARRAYSIZE(path) ? wstring(path, len) : wstring{};
+}
+
+// Registration only makes MyPic a candidate. Ask the shell which executable
+// actually handles Open, including a choice made through "Open with".
+inline AssociationSelection defaultFormats(const wstring &exe) {
+    AssociationSelection defaults{};
+    if (exe.empty())
+        return defaults;
+    wchar_t path[32768];
+    for (size_t i = 0; i < defaults.size(); ++i) {
+        DWORD length = ARRAYSIZE(path);
+        defaults[i] = AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_EXECUTABLE, formatExtensions[i],
+                                        L"open", path, &length) == S_OK && !_wcsicmp(path, exe.c_str());
+    }
+    return defaults;
+}
+
 // Remove only our own entries. A program chosen since registration must survive.
 template <class Reader, class Writer, class Eraser>
 LSTATUS removeFormat(LPCWSTR ext, Reader read, Writer write, Eraser erase) {
@@ -108,7 +142,8 @@ LSTATUS removeFormat(LPCWSTR ext, Reader read, Writer write, Eraser erase) {
         if (status)
             return status;
     }
-    if ((status = clear(key + L"\\OpenWithProgids", L"MyPic.Image")) || (status = clear(backupKey, ext)))
+    if ((status = clear(viewerVerbKey(ext), nullptr)) ||
+        (status = clear(key + L"\\OpenWithProgids", L"MyPic.Image")) || (status = clear(backupKey, ext)))
         return status;
     return clear(associationKey, ext);
 }
@@ -116,17 +151,19 @@ LSTATUS removeFormat(LPCWSTR ext, Reader read, Writer write, Eraser erase) {
 template <class Reader, class Writer, class Eraser>
 LSTATUS applyFormats(const wstring &exe, const AssociationSelection &before, const AssociationSelection &after,
                      Reader read, Writer write, Eraser erase, wstring &failed) {
-    std::vector<LPCWSTR> added;
+    // Reapply also repairs registrations from older versions or a moved
+    // portable folder, even if the set of checked formats did not change.
+    std::vector<LPCWSTR> selected;
     for (size_t i = 0; i < after.size(); ++i)
-        if (after[i] && !before[i])
-            added.push_back(formatExtensions[i]);
+        if (after[i])
+            selected.push_back(formatExtensions[i]);
     LSTATUS result = ERROR_SUCCESS;
-    if (!added.empty()) {
-        result = registerViewer(exe, write, added);
+    if (!selected.empty()) {
+        result = registerViewer(exe, write, selected);
         if (result)
             return result;
         auto base = [&](const wstring &key, wstring &value) { return read(key, L"", value); };
-        result = resetBaseAssociations(base, write, failed, added);
+        result = resetBaseAssociations(base, write, failed, selected);
     }
     for (size_t i = 0; i < after.size(); ++i) {
         if (after[i] || !before[i])
@@ -141,35 +178,30 @@ LSTATUS applyFormats(const wstring &exe, const AssociationSelection &before, con
     return result;
 }
 
-inline bool configureDefaults(HWND owner, const AssociationSelection &before, const AssociationSelection &after) {
-    wchar_t exe[32768];
-    auto len = GetModuleFileNameW(nullptr, exe, ARRAYSIZE(exe));
-    if (!len || len >= ARRAYSIZE(exe)) {
+inline void configureDefaults(HWND owner, const AssociationSelection &before, const AssociationSelection &after,
+                              AssociationSelection &defaults) {
+    auto exe = viewerExecutable();
+    if (exe.empty()) {
         MessageBoxW(owner, L"无法获取当前 MyPic 的路径。", L"MyPic", MB_ICONERROR);
-        return false;
+        return;
     }
     auto write = [](const wstring &key, LPCWSTR name, const wstring &value) {
         return RegSetKeyValueW(HKEY_CURRENT_USER, key.c_str(), name, REG_SZ, value.c_str(),
                                DWORD((value.size() + 1) * sizeof(wchar_t)));
     };
     auto erase = [](const wstring &key, LPCWSTR name) {
+        // Only our private MyPic.Open verb uses a null name. The empty
+        // string elsewhere denotes just the unnamed value of an extension.
+        if (!name)
+            return RegDeleteTreeW(HKEY_CURRENT_USER, key.c_str());
         return RegDeleteKeyValueW(HKEY_CURRENT_USER, key.c_str(), name);
     };
     wstring failed;
     auto status = applyFormats(exe, before, after, readAssociation, write, erase, failed);
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    defaults = defaultFormats(exe);
     if (status != ERROR_SUCCESS) {
         auto message = L"未能更新部分打开方式" + failed + L"\n系统错误码 " + std::to_wstring(status);
         MessageBoxW(owner, message.c_str(), L"MyPic", MB_ICONWARNING);
-        return false;
     }
-    auto launch = [&](LPCWSTR uri) {
-        return reinterpret_cast<INT_PTR>(
-                   ShellExecuteW(owner, L"open", uri, nullptr, nullptr, SW_SHOWNORMAL)) > 32;
-    };
-    if (!launch(L"ms-settings:defaultapps?registeredAppUser=MyPic") && !launch(L"ms-settings:defaultapps"))
-        MessageBoxW(owner,
-                    L"已注册 MyPic。请在 Windows 设置 → 应用 → 默认应用中搜索 MyPic，选择要关联的图片格式。",
-                    L"MyPic", MB_ICONINFORMATION);
-    return true;
 }
